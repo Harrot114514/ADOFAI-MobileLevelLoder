@@ -27,6 +27,7 @@ static void* open_il2cpp_handle() {
 // dlsym lookups on this device.
 struct ApiEntry { const char* name; uint64_t rva; };
 static const ApiEntry kApiTable[] = {
+    { "il2cpp_resolve_icall",             0x1F55760 },
     { "il2cpp_domain_get",                0x1F55C88 },
     { "il2cpp_domain_get_assemblies",     0x1F55C94 },
     { "il2cpp_assembly_get_image",        0x1F5578C },
@@ -102,6 +103,8 @@ bool il2cpp_resolve() {
     RESOLVE(object_new, "il2cpp_object_new");
     RESOLVE(free, "il2cpp_free");
     RESOLVE(class_get_name, "il2cpp_class_get_name");
+    il2cpp.resolve_icall = reinterpret_cast<decltype(il2cpp.resolve_icall)>(
+        resolve_sym("il2cpp_resolve_icall"));
     if (ok) {
         LOGI("il2cpp: API resolved via handle %p", g_il2cpp_handle);
     } else {

@@ -20,6 +20,7 @@ void* hook_install(void* target, void* handler);
 extern "C" void hk_GetTouch_asm(void);
 extern "C" void call_get_touch_orig(void* fn, void* retbuf, int index);
 #include "input.cpp"
+Il2CppApi il2cpp{};
 
 // ---- fake Unity Input layer (simulates the real one)
 static TouchEvent g_fake[8]; static int g_fake_n = 0;

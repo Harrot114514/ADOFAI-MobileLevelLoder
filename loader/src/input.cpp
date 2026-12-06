@@ -1,5 +1,6 @@
 #include "input.hpp"
 #include "hooks.hpp"
+#include "il2cpp.hpp"
 #include "game.hpp"
 #include "util.hpp"
 #include <string.h>
@@ -16,8 +17,6 @@ static const uint64_t RVA_Input_GetMouseButton    = 0x461FD44; // static bool In
 static const uint64_t RVA_Input_GetMouseButtonDown= 0x461FD80;
 static const uint64_t RVA_Input_GetMouseButtonUp  = 0x461FDBC;
 static const uint64_t RVA_Input_get_mousePosition = 0x4620204; // static Vector3 (HFA)
-static const uint64_t RVA_Screen_get_width = 0x4569838;
-static const uint64_t RVA_Screen_get_height = 0x4569860;
 
 // Touch struct layout (verified in dump): fingerId @0, position @4, phase @36
 #define TOUCH_POS   4
@@ -64,8 +63,6 @@ typedef Vec3    (*pfn_get_mouse_position)(void);
 static pfn_get_touchcount   orig_touchcount = nullptr;
 static void* raw_gettouch = nullptr;  // trampoline or unpatched managed entry
 static pfn_get_touchcount raw_touchcount = nullptr;
-static pfn_get_touchcount screen_width = nullptr;
-static pfn_get_touchcount screen_height = nullptr;
 static pfn_get_mouse_button orig_mouse_btn      = nullptr;
 static pfn_get_mouse_button orig_mouse_btn_down = nullptr;
 static pfn_get_mouse_button orig_mouse_btn_up   = nullptr;
@@ -142,10 +139,33 @@ static void update_button_drag(const TouchEvent& touch) {
     g_btn[3] = g_btn[1] + height;
 }
 
+using ScreenDimension = int (*)();
+
+struct ScreenGetters {
+    ScreenDimension width;
+    ScreenDimension height;
+};
+
+static ScreenGetters resolve_screen_getters() {
+    if (!il2cpp.resolve_icall) return {};
+    // Use the native entry points registered by Unity. The caller is already
+    // on the game thread and has read a touch from Unity's input system.
+    return {
+        reinterpret_cast<ScreenDimension>(il2cpp.resolve_icall("UnityEngine.Screen::get_width()")),
+        reinterpret_cast<ScreenDimension>(il2cpp.resolve_icall("UnityEngine.Screen::get_height()")),
+    };
+}
+
 static bool route_touch_samples(TouchEvent* touches, int count) {
     const bool ui_open = g_ui_open.load();
-    const int width = count > 0 && screen_width ? screen_width() : 0;
-    const int height = count > 0 && screen_height ? screen_height() : 0;
+    int width = 0, height = 0;
+    if (count > 0) {
+        static const ScreenGetters screen = resolve_screen_getters();
+        if (screen.width && screen.height) {
+            width = screen.width();
+            height = screen.height();
+        }
+    }
     bool consumed = false;
     {
         std::lock_guard<std::mutex> lock(g_btn_mutex);
@@ -292,8 +312,6 @@ bool input_hooks_install() {
     if (orig_touchcount) return true; // already installed
     if (!g_il2cpp_base) return false;
 
-    screen_width = reinterpret_cast<pfn_get_touchcount>(g_il2cpp_base + RVA_Screen_get_width);
-    screen_height = reinterpret_cast<pfn_get_touchcount>(g_il2cpp_base + RVA_Screen_get_height);
     void* get_touch = reinterpret_cast<void*>(g_il2cpp_base + RVA_Input_GetTouch);
     void* touch_trampoline = hook_install(get_touch, reinterpret_cast<void*>(&hk_GetTouch_asm));
     raw_gettouch = touch_trampoline ? touch_trampoline : get_touch;
