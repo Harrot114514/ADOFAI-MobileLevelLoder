@@ -104,5 +104,5 @@ Touch 结构体（68 字节）：fingerId@0、position@4(Vector2)、phase@36
 
 - 仅 arm64（游戏本身即 arm64-only 的 libil2cpp）。
 - 无存储权限时只能浏览游戏自有数据目录（系统限制，非工具限制）。
-- 悬浮按钮依赖游戏每帧轮询 `Input.touchCount`（Unity 旧输入在任何场景都会
-  轮询；个别 Loading 画面可能不响应）。
+- 悬浮按钮从 `Input.touchCount`、`Input.touches` 与旧输入系统的鼠标轮询读取触摸。
+  个别暂停输入轮询的加载画面需要等轮询恢复。
