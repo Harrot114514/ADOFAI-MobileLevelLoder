@@ -34,6 +34,7 @@ static Lang g_lang = LANG_ZH;
 enum Theme { THEME_DARK, THEME_LIGHT };
 static Theme g_theme = THEME_DARK;
 static bool g_nofail_setting = false;   // 不败模式
+static bool g_custom_autoplay = false;
 static int  g_diff_setting = 1;         // 难度: 0=宽松 1=普通 2=严格
 
 static const ImVec4 kViolet       = ImVec4(0.55f, 0.36f, 0.71f, 1.0f);
@@ -791,6 +792,9 @@ static void draw_game_page() {
     if (ToggleSwitch(S("不败模式 (No Fail)", "No Fail"), &g_nofail_setting)) {
         game_set_no_fail(g_nofail_setting);
         save_settings();
+    }
+    if (ToggleSwitch(S("自制谱面自动播放", "Custom level autoplay"), &g_custom_autoplay)) {
+        game_set_custom_autoplay(g_custom_autoplay);
     }
 
     ImGui::Spacing();

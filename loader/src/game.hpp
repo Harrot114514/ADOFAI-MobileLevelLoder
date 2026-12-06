@@ -33,6 +33,9 @@ bool game_install_load_level_hooks();
 // GCS.internalLevelName is null. Called from the load-level entry hooks.
 void game_force_custom_state();
 
+// Autoplay preference for custom levels. Safe to call from the overlay.
+void game_set_custom_autoplay(bool on);
+
 // NoFail (不败) / difficulty controls. Queued to the game main thread.
 bool game_set_no_fail(bool on);     // returns whether it was applied
 bool game_set_difficulty(int level); // 0=Lenient 1=Normal 2=Strict

@@ -1,8 +1,10 @@
 #include "game.hpp"
 #include "renderfix.hpp"
 #include "hooks.hpp"
+#include "input.hpp"
 #include "il2cpp.hpp"
 #include "util.hpp"
+#include <atomic>
 #include <string.h>
 #include <time.h>
 
@@ -148,6 +150,60 @@ bool game_in_gameplay_scene() {
     return fn_is_scn_game();
 }
 
+// Native autoplay for custom levels. The render thread publishes only the
+// preference; the game thread owns the current level and the managed flag.
+static constexpr uint64_t RVA_RDC_get_auto = 0x22A2444;
+static constexpr uint64_t RVA_RDC_set_auto = 0x22A2460;
+static constexpr uint64_t RVA_AnyValidInputWasTriggered = 0x2552950;
+// Return address after WaitForStartCo.MoveNext calls AnyValidInputWasTriggered.
+static constexpr uint64_t RVA_WaitForStart_after_input = 0x254F980;
+
+static std::atomic<bool> g_autoplay_requested{false};
+static bool g_autoplay_custom_level = false;
+static bool g_autoplay_applied = false;
+static bool g_previous_auto = false;
+
+static bool game_custom_pending(); // defined with the level-load hooks below
+
+void game_set_custom_autoplay(bool on) {
+    g_autoplay_requested.store(on);
+}
+
+static void set_native_autoplay(bool on) {
+    using GetAuto = bool (*)(const MethodInfo*);
+    using SetAuto = void (*)(bool, const MethodInfo*);
+    auto get_auto = reinterpret_cast<GetAuto>(g_il2cpp_base + RVA_RDC_get_auto);
+    auto set_auto = reinterpret_cast<SetAuto>(g_il2cpp_base + RVA_RDC_set_auto);
+    if (on) {
+        if (!g_autoplay_applied) g_previous_auto = get_auto(nullptr);
+        set_auto(true, nullptr);
+    } else if (g_autoplay_applied) {
+        set_auto(g_previous_auto, nullptr);
+    }
+    if (on != g_autoplay_applied) LOGI("game: custom autoplay %s", on ? "on" : "off");
+    g_autoplay_applied = on;
+}
+
+static void end_custom_autoplay() {
+    g_autoplay_custom_level = false;
+    set_native_autoplay(false);
+}
+
+using AnyValidInput = bool (*)(void*, const MethodInfo*);
+static AnyValidInput orig_any_valid_input = nullptr;
+
+static bool hk_any_valid_input(void* self, const MethodInfo* method) {
+    // Satisfy only the initial start prompt. Other callers handle gameplay
+    // and retry input and must continue to read the player's actual taps.
+    auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (caller == g_il2cpp_base + RVA_WaitForStart_after_input &&
+        g_autoplay_applied && g_autoplay_requested.load() && !input_ui_open()) {
+        void* controller = fn_get_controller();
+        if (controller && !fn_get_paused(controller)) return true;
+    }
+    return orig_any_valid_input(self, method);
+}
+
 // ------------------------------------------------------------------ NoFail / difficulty
 
 static bool g_queued_no_fail = false;
@@ -171,6 +227,13 @@ bool game_set_difficulty(int level) {
 }
 
 void game_apply_queued_options() {
+    if (g_autoplay_custom_level && (!fn_is_scn_game() || !game_custom_pending())) {
+        end_custom_autoplay();
+    }
+    if (g_autoplay_custom_level) {
+        bool on = g_autoplay_requested.load();
+        if (on != g_autoplay_applied) set_native_autoplay(on);
+    }
     if (g_queued_no_fail) {
         g_queued_no_fail = false;
         if (fld_useNoFail) {
@@ -192,6 +255,7 @@ void game_apply_queued_options() {
     }
     if (g_queued_quit) {
         g_queued_quit = false;
+        end_custom_autoplay();
         // clear the custom-level state so scnGame won't restart the level
         if (cls_gcs) {
             void* statics = *(void**)((uint8_t*)cls_gcs + 0xB8);
@@ -296,8 +360,6 @@ static void game_install_diag_hooks() {
 // level loads silently and the corrupted-string code never runs.
 static const uint64_t RVA_scnGame_ReloadSong         = 0x251F9D4; // void ReloadSong(bool force)
 static const uint64_t RVA_scnGame_ReloadCustomSounds = 0x2520ED4; // void ReloadCustomSounds(bool force)
-
-static bool game_custom_pending(); // defined below
 
 typedef void (*pfn_void_bool)(void* self, bool force);
 static pfn_void_bool orig_reloadsong = nullptr;
@@ -587,6 +649,7 @@ static bool scene_is_scncls(void* name) {
 // it from the main-thread action processor instead (next frame, outside the
 // tween callback stack).
 static void go_to_level_select() {
+    end_custom_autoplay();
     g_queued_goto_menu_fwd = true;
     static uint64_t last = 0;
     uint64_t now = monotonic_ms();
@@ -698,7 +761,12 @@ static void game_set_current_song_key(void* self) {
 }
 
 extern "C" bool hk_LoadAndPlayLevel_c(void* self, void* path) {
+    g_autoplay_custom_level = game_custom_pending() && fn_is_scn_game();
+    // The controller resets RDC.auto while the scene starts. Apply it here
+    // before scnGame.Play reads it, including when the player retries a level.
+    set_native_autoplay(g_autoplay_custom_level && g_autoplay_requested.load());
     bool r = orig_loadandplay(self, game_fix_level_path(path));
+    if (!r) end_custom_autoplay();
     game_set_current_song_key(self);
     return r;
 }
@@ -779,6 +847,14 @@ bool game_install_load_level_hooks() {
     if (!g_il2cpp_base) return false;
 
     game_install_diag_hooks();
+
+    if (!orig_any_valid_input) {
+        // The scoped start hook is optional. If installation fails, the
+        // normal start prompt still works with native autoplay.
+        orig_any_valid_input = reinterpret_cast<AnyValidInput>(hook_install(
+            reinterpret_cast<void*>(g_il2cpp_base + RVA_AnyValidInputWasTriggered),
+            reinterpret_cast<void*>(&hk_any_valid_input)));
+    }
 
     orig_concat2 = (pfn_concat2)hook_install(
         (void*)(g_il2cpp_base + RVA_string_Concat2), (void*)&hk_concat2_c);
