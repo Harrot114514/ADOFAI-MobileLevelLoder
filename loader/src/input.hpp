@@ -32,7 +32,7 @@ void input_set_ui_open(bool open);
 bool input_ui_open();
 
 // Pop captured touches for this frame (render thread).
-// Returns number of touches copied into out (max n).
+// Returns the number of touches copied into out (max n), or -1 if there is no new sample.
 int input_pop_touches(TouchEvent* out, int n);
 
 // Main-thread action queue (executed from the touch hook).

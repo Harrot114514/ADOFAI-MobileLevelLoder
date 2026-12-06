@@ -39,7 +39,7 @@ static bool  g_btn_moved = false;
 
 static std::mutex g_touch_mutex;
 static TouchEvent g_touches[16];
-static int  g_touch_count = 0;
+static int  g_touch_count = -1; // no sample pending for the renderer
 
 static int32_t g_consumed_finger = -1;     // finger being consumed (button tap)
 static std::mutex g_consumed_mutex;
@@ -118,15 +118,25 @@ extern "C" int32_t hk_get_touchCount() {
     int n = real > 16 ? 16 : real;
     {
         std::lock_guard<std::mutex> lk(g_touch_mutex);
-        g_touch_count = n;
-        for (int i = 0; i < n; i++) {
-            uint8_t buf[TOUCH_SIZE + 8];
-            call_get_touch_orig((void*)orig_gettouch, buf, i);
-            TouchEvent& t = g_touches[i];
-            memcpy(&t.x, buf + TOUCH_POS, 4);
-            memcpy(&t.y, buf + TOUCH_POS + 4, 4);
-            memcpy(&t.phase, buf + TOUCH_PHASE, 4);
-            memcpy(&t.finger, buf, 4);
+        if (n == 0 && g_touch_count > 0) {
+            // Preserve a release if Unity samples the next empty touch
+            // state before the render thread has consumed the Ended frame.
+            int releases = 0;
+            for (int i = 0; i < g_touch_count; ++i) {
+                if (g_touches[i].phase >= 3) g_touches[releases++] = g_touches[i];
+            }
+            g_touch_count = releases;
+        } else {
+            g_touch_count = n;
+            for (int i = 0; i < n; i++) {
+                uint8_t buf[TOUCH_SIZE + 8];
+                call_get_touch_orig((void*)orig_gettouch, buf, i);
+                TouchEvent& t = g_touches[i];
+                memcpy(&t.x, buf + TOUCH_POS, 4);
+                memcpy(&t.y, buf + TOUCH_POS, 4);
+                memcpy(&t.phase, buf + TOUCH_PHASE, 4);
+                memcpy(&t.finger, buf, 4);
+            }
         }
     }
 
@@ -329,7 +339,7 @@ int input_pop_touches(TouchEvent* out, int n) {
     std::lock_guard<std::mutex> lk(g_touch_mutex);
     int c = g_touch_count < n ? g_touch_count : n;
     if (c > 0) memcpy(out, g_touches, sizeof(TouchEvent) * c);
-    g_touch_count = 0;
+    g_touch_count = -1;
     return c;
 }
 
