@@ -70,9 +70,9 @@ int main() {
     void* gt_tramp = hook_install((void*)&real_input_get_touch, (void*)&hk_GetTouch_asm);
     assert(tc_tramp && gt_tramp);
     input_test_set_orig(tc_tramp, gt_tramp, nullptr, nullptr, nullptr, nullptr, nullptr);
-    input_set_button_rect(10, 10, 160, 70, 100.0f, 100.0f);
+    input_layout_button(640.0f, 360.0f, 100.0f, 40.0f);
     // --- scenario 1: overlay closed, tap on button (fires on release)
-    g_fake[0] = {50, 40, 0 /*Began*/, 1}; g_fake_n = 1;
+    g_fake[0] = {50, 335, 0 /*Began*/, 1}; g_fake_n = 1;
     int32_t seen = hk_get_touchCount();               // game's view
     printf("s1: game sees %d touches (expect 0, tap consumed)\n", seen);
     assert(seen == 0);
@@ -87,23 +87,44 @@ int main() {
     g_ui_open.store(true);
     // --- scenario 1b: drag the button (moves rect, does NOT open)
     g_ui_open.store(false);
-    input_set_button_rect(10, 10, 160, 70, 300.0f, 200.0f); // Unity rect: x[10,160] y[130,190]
-    g_fake[0] = {50, 150, 0 /*Began*/, 9}; g_fake_n = 1;
-    hk_get_touchCount();
-    g_fake[0].x = 50; g_fake[0].y = 170; g_fake[0].phase = 1; // moved 20px -> drag
-    hk_get_touchCount();
-    g_fake[0].phase = 3;   // Ended frame
-    hk_get_touchCount();
+    const auto layout = [] { return input_layout_button(640, 360, 100, 40); };
+    const auto visible_center = [&] {
+        const auto rect = layout();
+        struct Point { float x, y; };
+        return Point{
+            (std::max(0.0f, rect.x) + std::min(640.0f, rect.x + rect.width)) * 0.5f,
+            (std::max(0.0f, rect.y) + std::min(360.0f, rect.y + rect.height)) * 0.5f,
+        };
+    };
+    const auto touch = [](float x, float y, int phase) {
+        g_fake[0] = {x, 360 - y, phase, 9};
+        g_fake_n = 1;
+        assert(hk_get_touchCount() == 0);
+    };
+    const auto drag = [&](float x, float y) {
+        const auto start = visible_center();
+        touch(start.x, start.y, 0);
+        touch(x, y, 1);
+        touch(x, y, 3);
+        assert(!input_button_tapped());
+    };
+    const struct { float x, y; ButtonEdge edge; } edges[] = {
+        {0, 180, ButtonEdge::Left}, {639, 180, ButtonEdge::Right},
+        {320, 0, ButtonEdge::Top}, {320, 359, ButtonEdge::Bottom},
+    };
+    for (const auto& edge : edges) {
+        drag(320, 180);
+        assert(layout().edge == ButtonEdge::None);
+        drag(edge.x, edge.y);
+        assert(layout().edge == edge.edge);
+        const auto center = visible_center();
+        touch(center.x, center.y, 0);
+        touch(center.x, center.y, 3);
+        assert(input_button_tapped());
+    }
+    puts("s1b: launcher docks on each edge, opens from the visible tab and can be dragged back");
     g_fake_n = 0;
     hk_get_touchCount();
-    assert(!input_button_tapped()); // drag, not a tap
-    float x0, y0, x1, y1;
-    input_get_button_rect(&x0, &y0, &x1, &y1);
-    printf("s1b: button rect after drag: (%.0f,%.0f)-(%.0f,%.0f) (expect tucked near left edge)\n", x0, y0, x1, y1);
-    // released near the left edge -> floating-ball tuck (25% visible)
-    assert(x0 < 0.0f && x1 == 37.5f && y0 == 140.0f); // tucked left, y preserved
-    // consume any queued tapped flag
-    input_button_tapped();
 
     // --- scenario 2: overlay open, game touch suppressed, captured touches available
     g_ui_open.store(true); // render thread opened the window

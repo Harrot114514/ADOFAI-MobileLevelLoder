@@ -8,6 +8,7 @@
 #include <time.h>
 #include <sys/stat.h>
 #include <mutex>
+#include <errno.h>
 
 // ------------------------------------------------------------------ logging
 // Every line goes to logcat AND is appended to the on-disk log:
@@ -16,6 +17,8 @@
 static std::mutex g_log_mutex;
 static FILE* g_log_file = nullptr;
 static bool g_log_tried = false;
+static bool g_log_enabled = true;
+static bool g_log_setting_loaded = false;
 
 // The game data dir base, resolved at runtime from /proc/self/cmdline
 // (the process name == the package name), so renaming the package doesn't
@@ -23,7 +26,6 @@ static bool g_log_tried = false;
 static char g_data_dir[512] = "";
 
 static void resolve_data_dir() {
-    if (g_data_dir[0]) return;
     char cmdline[256] = "";
     FILE* f = fopen("/proc/self/cmdline", "rb");
     if (f) {
@@ -37,7 +39,8 @@ static void resolve_data_dir() {
 }
 
 const char* get_data_dir() {
-    resolve_data_dir();
+    static std::once_flag data_dir_once;
+    std::call_once(data_dir_once, resolve_data_dir);
     return g_data_dir;
 }
 
@@ -59,17 +62,64 @@ static void mkdirs(const char* path) {
 static void log_file_open() {
     if (g_log_file || g_log_tried) return;
     g_log_tried = true;
-    resolve_data_dir();
+    const char* data_dir = get_data_dir();
     char dir[700];
-    snprintf(dir, sizeof(dir), "%s/log", g_data_dir);
-    mkdirs(g_data_dir);
+    snprintf(dir, sizeof(dir), "%s/log", data_dir);
+    mkdirs(data_dir);
     mkdirs(dir);
     char path[800];
     snprintf(path, sizeof(path), "%s/adofailoader.log", dir);
     g_log_file = fopen(path, "a");
 }
 
+static void log_marker_path(char* path, size_t size) {
+    snprintf(path, size, "%s/adofailoader-log.disabled", get_data_dir());
+}
+
+// Caller holds g_log_mutex. Read this before the first startup log so an
+// opted-out session does not create a file during JNI initialization.
+static bool log_enabled_locked() {
+    if (!g_log_setting_loaded) {
+        char path[700];
+        log_marker_path(path, sizeof(path));
+        struct stat st;
+        g_log_enabled = stat(path, &st) != 0;
+        g_log_setting_loaded = true;
+    }
+    return g_log_enabled;
+}
+
+bool log_enabled() {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    return log_enabled_locked();
+}
+
+bool log_set_enabled(bool enabled) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (enabled == log_enabled_locked()) return true;
+
+    char path[700];
+    log_marker_path(path, sizeof(path));
+    if (enabled) {
+        if (remove(path) != 0 && errno != ENOENT) return false;
+    } else {
+        mkdirs(get_data_dir());
+        FILE* marker = fopen(path, "w");
+        if (!marker) return false;
+        fclose(marker);
+        if (g_log_file) {
+            fclose(g_log_file);
+            g_log_file = nullptr;
+        }
+    }
+    g_log_tried = false;
+    g_log_enabled = enabled;
+    return true;
+}
+
 void log_line(int level, const char* fmt, ...) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (!log_enabled_locked()) return;
     char msg[1024];
     va_list ap;
     va_start(ap, fmt);
@@ -80,7 +130,6 @@ void log_line(int level, const char* fmt, ...) {
                         level == LOG_WARN ? ANDROID_LOG_WARN : ANDROID_LOG_INFO,
                         TAG, "%s", msg);
 
-    std::lock_guard<std::mutex> lk(g_log_mutex);
     if (!g_log_file) log_file_open();
     if (g_log_file) {
         struct timespec ts;
@@ -111,16 +160,15 @@ void log_error(const char* fmt, ...) {
 }
 
 void log_clear() {
-    {
-        std::lock_guard<std::mutex> lk(g_log_mutex);
-        if (g_log_file) { fclose(g_log_file); g_log_file = nullptr; }
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    if (g_log_file) {
+        fclose(g_log_file);
+        g_log_file = nullptr;
     }
-    // NOTE: do NOT call LOGI while holding g_log_mutex (log_line locks it
-    // again -> deadlock). Build the path outside the lock.
+    g_log_tried = false;
     char path[700];
-    snprintf(path, sizeof(path), "%s/log/adofailoader.log", g_data_dir);
+    snprintf(path, sizeof(path), "%s/log/adofailoader.log", get_data_dir());
     remove(path);
-    log_line(LOG_INFO, "log: cleared");
 }
 
 static uint64_t g_found_base = 0;

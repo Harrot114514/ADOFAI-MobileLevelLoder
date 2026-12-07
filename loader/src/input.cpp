@@ -29,14 +29,14 @@ extern "C" void hk_GetTouch_asm(void);
 
 static std::atomic<bool> g_ui_open{false};
 static std::atomic<bool> g_button_tapped{false};
-static float g_btn[4] = {0, 0, 0, 0};      // floating button rect (Unity touch coords, y-up)
+static FloatingButtonLayout g_btn{};
 static std::mutex g_btn_mutex;
 static float g_display_w = 0.0f, g_display_h = 0.0f;
 
 // Floating-button gesture and touch consumption share the rect mutex.
 static int32_t g_btn_finger = -1;
 static float g_btn_press_x = 0, g_btn_press_y = 0;
-static float g_btn_origin[4] = {0, 0, 0, 0};
+static float g_btn_origin_x = 0, g_btn_origin_y = 0;
 static bool  g_btn_moved = false;
 
 static std::mutex g_touch_mutex;
@@ -110,16 +110,30 @@ static TouchEvent unpack_touch(const uint8_t* raw) {
     return touch;
 }
 
+static void dock_button(ButtonEdge edge) {
+    constexpr float visible = 0.40f;
+    g_btn.edge = edge;
+    switch (edge) {
+        case ButtonEdge::Left:   g_btn.x = -g_btn.width * (1.0f - visible); break;
+        case ButtonEdge::Right:  g_btn.x = g_display_w - g_btn.width * visible; break;
+        case ButtonEdge::Top:    g_btn.y = -g_btn.height * (1.0f - visible); break;
+        case ButtonEdge::Bottom: g_btn.y = g_display_h - g_btn.height * visible; break;
+        case ButtonEdge::None:   break;
+    }
+}
+
 static void finish_button_gesture(bool cancelled) {
     if (g_btn_moved) {
-        const float width = g_btn[2] - g_btn[0];
-        const float visible = width * 0.25f;
-        if (g_btn[0] < g_display_w * 0.15f) {
-            g_btn[0] = visible - width;
-            g_btn[2] = visible;
-        } else if (g_btn[2] > g_display_w * 0.85f) {
-            g_btn[0] = g_display_w - visible;
-            g_btn[2] = g_btn[0] + width;
+        const float distances[] = {
+            g_btn.x, g_display_w - g_btn.x - g_btn.width,
+            g_btn.y, g_display_h - g_btn.y - g_btn.height,
+        };
+        const ButtonEdge edges[] = {
+            ButtonEdge::Left, ButtonEdge::Right, ButtonEdge::Top, ButtonEdge::Bottom,
+        };
+        const float* nearest = std::min_element(distances, distances + 4);
+        if (*nearest <= std::min(g_display_w, g_display_h) * 0.10f) {
+            dock_button(edges[nearest - distances]);
         }
     } else if (!cancelled) {
         g_button_tapped.store(true);
@@ -127,16 +141,13 @@ static void finish_button_gesture(bool cancelled) {
     g_btn_finger = -1;
 }
 
-static void update_button_drag(const TouchEvent& touch) {
-    const float dx = touch.x - g_btn_press_x, dy = touch.y - g_btn_press_y;
+static void update_button_drag(float x, float y) {
+    const float dx = x - g_btn_press_x, dy = y - g_btn_press_y;
     if (dx * dx + dy * dy > 12.0f * 12.0f) g_btn_moved = true;
     if (!g_btn_moved) return;
-    const float width = g_btn_origin[2] - g_btn_origin[0];
-    const float height = g_btn_origin[3] - g_btn_origin[1];
-    g_btn[0] = std::clamp(g_btn_origin[0] + dx, 0.0f, std::max(0.0f, g_display_w - width));
-    g_btn[1] = std::clamp(g_btn_origin[1] + dy, 0.0f, std::max(0.0f, g_display_h - height));
-    g_btn[2] = g_btn[0] + width;
-    g_btn[3] = g_btn[1] + height;
+    g_btn.edge = ButtonEdge::None;
+    g_btn.x = std::clamp(g_btn_origin_x + dx, 0.0f, g_display_w - g_btn.width);
+    g_btn.y = std::clamp(g_btn_origin_y + dy, 0.0f, g_display_h - g_btn.height);
 }
 
 using ScreenDimension = int (*)();
@@ -178,19 +189,21 @@ static bool route_touch_samples(TouchEvent* touches, int count) {
             touch.x *= sx;
             touch.y *= sy;
             if (ui_open) continue;
+            const float y = g_display_h - touch.y;
             if (touch.phase == 0 && g_btn_finger < 0 && !g_button_tapped.load() &&
-                g_display_w > 0 && touch.x >= g_btn[0] && touch.x <= g_btn[2] &&
-                touch.y >= g_btn[1] && touch.y <= g_btn[3]) {
+                g_display_w > 0 && touch.x >= g_btn.x && touch.x <= g_btn.x + g_btn.width &&
+                y >= g_btn.y && y <= g_btn.y + g_btn.height) {
                 g_btn_finger = touch.finger;
                 g_consumed_finger = touch.finger;
                 g_btn_press_x = touch.x;
-                g_btn_press_y = touch.y;
+                g_btn_press_y = y;
                 g_btn_moved = false;
-                memcpy(g_btn_origin, g_btn, sizeof(g_btn));
+                g_btn_origin_x = std::clamp(g_btn.x, 0.0f, g_display_w - g_btn.width);
+                g_btn_origin_y = std::clamp(g_btn.y, 0.0f, g_display_h - g_btn.height);
             }
             if (touch.finger == g_btn_finger) {
                 seen_button_finger = true;
-                if (touch.phase != 4) update_button_drag(touch);
+                if (touch.phase != 4) update_button_drag(touch.x, y);
                 if (touch.phase >= 3) finish_button_gesture(touch.phase == 4);
             }
             if (touch.finger == g_consumed_finger) seen_consumed_finger = true;
@@ -339,21 +352,26 @@ bool input_hooks_install() {
     return ok;
 }
 
-void input_set_button_rect(float x0, float y0, float x1, float y1, float display_w, float display_h) {
-    std::lock_guard<std::mutex> lk(g_btn_mutex);
-    if (g_btn_finger >= 0) return; // dragging: main thread owns the rect
+FloatingButtonLayout input_layout_button(float display_w, float display_h, float width, float height) {
+    std::lock_guard<std::mutex> lock(g_btn_mutex);
+    width = std::min(width, display_w);
+    height = std::min(height, display_h);
+    if (g_display_w == display_w && g_display_h == display_h &&
+        g_btn.width == width && g_btn.height == height) return g_btn;
+
+    const float x = g_display_w > 0 ? g_btn.x * display_w / g_display_w : 10.0f;
+    const float y = g_display_h > 0 ? g_btn.y * display_h / g_display_h : 10.0f;
     g_display_w = display_w;
     g_display_h = display_h;
-    // ImGui y-down -> Unity touch y-up
-    g_btn[0] = x0;
-    g_btn[1] = display_h - y1;
-    g_btn[2] = x1;
-    g_btn[3] = display_h - y0;
-}
-
-void input_get_button_rect(float* x0, float* y0, float* x1, float* y1) {
-    std::lock_guard<std::mutex> lk(g_btn_mutex);
-    *x0 = g_btn[0]; *y0 = g_btn[1]; *x1 = g_btn[2]; *y1 = g_btn[3];
+    g_btn.width = width;
+    g_btn.height = height;
+    g_btn.x = std::clamp(x, 0.0f, display_w - width);
+    g_btn.y = std::clamp(y, 0.0f, display_h - height);
+    dock_button(g_btn.edge);
+    // The viewport changed during a gesture. The next press starts from
+    // the new bounds rather than from the old finger origin.
+    g_btn_finger = -1;
+    return g_btn;
 }
 
 bool input_button_tapped() {

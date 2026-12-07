@@ -782,13 +782,13 @@ static int g_page = 0; // 0 = file browser, 1 = game, 2 = settings
 
 // Phone-settings-style toggle switch (sliding pill), theme-aware.
 // Returns true when the value changed.
-static bool ToggleSwitch(const char* label, bool* v) {
+static bool ToggleSwitch(const char* label, bool* v, bool allow_click = true) {
     const float W = 40.0f * g_scale;
     const float H = 22.0f * g_scale;
     const float row_h = 34.0f * g_scale;
     ImVec2 p = ImGui::GetCursorScreenPos();
     // align the label with the switch's vertical center
-    bool clicked = ImGui::InvisibleButton(label, ImVec2(-1, row_h));
+    bool clicked = ImGui::InvisibleButton(label, ImVec2(-1, row_h)) && allow_click;
     bool hovered = ImGui::IsItemHovered();
     p.y += (row_h - H) * 0.5f;
     if (clicked) *v = !*v;
@@ -836,72 +836,39 @@ static void draw_game_page() {
     ImGui::Separator();
     ImGui::Spacing();
 
-    // return to the mobile main menu (clean quit, bypasses the game's own
-    // buggy PC-leftover quit path)
-    if (ImGui::Button(S("返回主页面", "Back to main menu"), ImVec2(-1, 0))) {
+    const char* title = S("确认返回主界面", "Confirm return to main menu");
+    if (ImGui::Button(S("返回主界面", "Back to main menu"), ImVec2(-1, 0))) {
+        ImGui::OpenPopup(title);
+    }
+
+    const float dlg_w = dialog_width();
+    ImGui::SetNextWindowSizeConstraints(ImVec2(dlg_w, 0.0f), ImVec2(dlg_w, 100000.0f));
+    if (!ImGui::BeginPopupModal(title, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) return;
+
+    ImGui::TextWrapped("%s", S("确定返回主界面？当前关卡将退出。",
+                               "Return to the main menu and leave the current level?"));
+    ImGui::Spacing();
+    const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.0f;
+    if (ImGui::Button(S("取消", "Cancel"), ImVec2(bw, 0)) && !g_cancelled_touch) {
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Button, kViolet);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, kVioletHover);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, kVioletActive);
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+    const bool confirmed = ImGui::Button(S("确认返回", "Return"), ImVec2(bw, 0)) &&
+                           !g_cancelled_touch;
+    ImGui::PopStyleColor(4);
+    if (confirmed) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+
+    if (confirmed) {
         g_open = false;
         input_set_ui_open(false);
         game_queue_quit_to_mobile_menu();
     }
 }
-
-static void draw_settings_page() {
-    ImGui::Text("%s", S("语言 / Language", "Language"));
-    ImGui::Spacing();
-    if (ImGui::Selectable(S("中文", "Chinese"), g_lang == LANG_ZH)) {
-        g_lang = LANG_ZH;
-        save_settings();
-    }
-    if (ImGui::Selectable("English", g_lang == LANG_EN)) {
-        g_lang = LANG_EN;
-        save_settings();
-    }
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    ImGui::Text("%s", S("主题 / Theme", "Theme"));
-    ImGui::Spacing();
-    if (ImGui::Selectable(S("暗色主题", "Dark theme"), g_theme == THEME_DARK)) {
-        g_theme = THEME_DARK;
-        apply_theme(g_scale);
-        save_settings();
-    }
-    if (ImGui::Selectable(S("亮色主题", "Light theme"), g_theme == THEME_LIGHT)) {
-        g_theme = THEME_LIGHT;
-        apply_theme(g_scale);
-        save_settings();
-    }
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    ImGui::Text("%s", S("文件选择器 / Browser", "Browser"));
-    ImGui::Spacing();
-    if (ToggleSwitch(S("仅显示关卡文件", "Only level files"), &g_show_only_levels)) {
-        scan_dir();
-        save_settings();
-    }
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    if (ImGui::Button(S("清理日志", "Clear log"), ImVec2(-1, 0))) {
-        log_clear();
-    }
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-    ImGui::TextDisabled("%s v1.1.10.1", S("冰与火之舞 移动版铺面加载器", "ADoFAI Mobile Level Loader"));
-    ImGui::TextDisabled("%s", S("设置保存在游戏数据目录 files/adofai_loader.ini",
-                               "Settings are saved in the game data dir: files/adofai_loader.ini"));
-}
-
-// -------------------------------------------------------------- UI
 
 struct ListTouch {
     bool down = false;
@@ -927,6 +894,79 @@ struct ListTouch {
         if (ImGui::IsMouseReleased(0)) down = false;
     }
 };
+
+static void draw_settings_controls(bool allow_tap) {
+    ImGui::Text("%s", S("语言 / Language", "Language"));
+    ImGui::Spacing();
+    if (ImGui::Selectable(S("中文", "Chinese"), g_lang == LANG_ZH) && allow_tap) {
+        g_lang = LANG_ZH;
+        save_settings();
+    }
+    if (ImGui::Selectable("English", g_lang == LANG_EN) && allow_tap) {
+        g_lang = LANG_EN;
+        save_settings();
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::Text("%s", S("主题 / Theme", "Theme"));
+    ImGui::Spacing();
+    if (ImGui::Selectable(S("暗色主题", "Dark theme"), g_theme == THEME_DARK) && allow_tap) {
+        g_theme = THEME_DARK;
+        apply_theme(g_scale);
+        save_settings();
+    }
+    if (ImGui::Selectable(S("亮色主题", "Light theme"), g_theme == THEME_LIGHT) && allow_tap) {
+        g_theme = THEME_LIGHT;
+        apply_theme(g_scale);
+        save_settings();
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::Text("%s", S("文件选择器 / Browser", "Browser"));
+    ImGui::Spacing();
+    if (ToggleSwitch(S("仅显示关卡文件", "Only level files"), &g_show_only_levels, allow_tap)) {
+        scan_dir();
+        save_settings();
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+
+    static bool log_setting_failed = false;
+    bool logging = log_enabled();
+    if (ToggleSwitch(S("启用日志", "Enable logging"), &logging, allow_tap)) {
+        log_setting_failed = !log_set_enabled(logging);
+    }
+    if (log_setting_failed) {
+        ImGui::TextWrapped("%s", S("无法保存日志设置", "Could not save the logging setting"));
+    }
+    if (ImGui::Button(S("清理日志", "Clear log"), ImVec2(-1, 0)) && allow_tap) {
+        log_clear();
+    }
+
+    ImGui::Spacing();
+    ImGui::Separator();
+    ImGui::Spacing();
+    ImGui::TextDisabled("%s v1.1.10.1", S("冰与火之舞 移动版铺面加载器", "ADoFAI Mobile Level Loader"));
+    ImGui::TextDisabled("%s", S("设置保存在游戏数据目录 files/adofai_loader.ini",
+                               "Settings are saved in the game data dir: files/adofai_loader.ini"));
+}
+
+static void draw_settings_page() {
+    static ListTouch touch;
+    if (ImGui::BeginChild("##settings-scroll", ImVec2(0, 0))) {
+        touch.update();
+        draw_settings_controls(!touch.dragged && !g_cancelled_touch);
+    }
+    ImGui::EndChild();
+}
 
 // -------------------------------------------------------------- zip import
 
@@ -1260,58 +1300,61 @@ static void draw_file_browser() {
     draw_load_confirm();
 }
 
-static void draw_overlay(float w, float h) {
+static void draw_floating_button(float w, float h) {
+    // Use the same bounds for drawing and touch hit testing.
+    const auto button = input_layout_button(w, h, 100.0f * g_scale, 40.0f * g_scale);
+    const bool hidden = button.edge != ButtonEdge::None;
+    const float opacity = hidden ? 0.5f : 1.0f;
+    ImVec4 bg = g_theme == THEME_DARK ? ImVec4(0.19f, 0.17f, 0.26f, 0.88f)
+                                     : ImVec4(0.91f, 0.89f, 0.97f, 0.92f);
+    ImVec4 border(0.55f, 0.36f, 0.71f, 0.60f);
+    ImVec4 text = g_theme == THEME_DARK ? ImVec4(0.88f, 0.80f, 1.0f, 1.0f)
+                                       : ImVec4(0.48f, 0.32f, 0.73f, 1.0f);
+    bg.w *= opacity;
+    border.w *= opacity;
+    text.w *= opacity;
+    const ImVec2 min(button.x, button.y), max(button.x + button.width, button.y + button.height);
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    draw->AddRectFilled(min, max, ImGui::GetColorU32(bg), 7.0f * g_scale);
+    draw->AddRect(min, max, ImGui::GetColorU32(border), 7.0f * g_scale);
+    const ImU32 ink = ImGui::GetColorU32(text);
 
-    // ---- floating toggle button (when window closed)
-    // Interaction (tap=drag detection) is handled on the game thread in
-    // input.cpp; this window is purely visual (NoInputs) and follows the rect.
+    if (!hidden) {
+        const char* label = S("加载关卡", "Load Level");
+        ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 0.5f);
+        const ImVec2 ts = ImGui::CalcTextSize(label);
+        draw->AddText(ImVec2((min.x + max.x - ts.x) * 0.5f, (min.y + max.y - ts.y) * 0.5f),
+                      ink, label);
+        ImGui::PopFont();
+        return;
+    }
+
+    // The clipped tab shows the direction to pull it back onto the screen.
+    const ImVec2 center((std::max(0.0f, min.x) + std::min(w, max.x)) * 0.5f,
+                        (std::max(0.0f, min.y) + std::min(h, max.y)) * 0.5f);
+    ImVec2 direction;
+    switch (button.edge) {
+        case ButtonEdge::Left:   direction = ImVec2( 1.0f,  0.0f); break;
+        case ButtonEdge::Right:  direction = ImVec2(-1.0f,  0.0f); break;
+        case ButtonEdge::Top:    direction = ImVec2( 0.0f,  1.0f); break;
+        case ButtonEdge::Bottom: direction = ImVec2( 0.0f, -1.0f); break;
+        case ButtonEdge::None:   return;
+    }
+    const float r = 3.5f * g_scale;
+    const ImVec2 chevron[] = {
+        ImVec2(center.x - r * (direction.x - direction.y), center.y - r * (direction.y + direction.x)),
+        ImVec2(center.x + r * direction.x, center.y + r * direction.y),
+        ImVec2(center.x - r * (direction.x + direction.y), center.y - r * (direction.y - direction.x)),
+    };
+    draw->AddPolyline(chevron, 3, ink, 1.25f * g_scale);
+}
+
+static void draw_overlay(float w, float h) {
     if (!g_open) {
         g_zip_auto_load = false; // a later-finishing import must ask, not jump
         g_pending_path.clear();  // an unconfirmed load dies with the panel
         g_pending_name.clear();
-        float bx0, by0, bx1, by1;
-        input_get_button_rect(&bx0, &by0, &bx1, &by1); // Unity coords (y-up)
-        ImVec2 pos(bx0, h - by1);
-        ImVec2 size(bx1 - bx0, by1 - by0);
-        if (size.x < 20.0f || size.y < 20.0f ||
-            bx1 < 0 || bx0 > w || by1 < 0 || by0 > h) {
-            // first frame, or the rect ended up fully off-screen: seed default
-            pos = ImVec2(10, 10);
-            size = ImVec2(200.0f * g_scale, 80.0f * g_scale);
-        }
-
-        ImGui::SetNextWindowPos(pos);
-        ImGui::SetNextWindowSize(size);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 14.0f * g_scale);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.0f);
-        if (g_theme == THEME_DARK) {
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.19f, 0.17f, 0.26f, 0.88f));
-        } else {
-            ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0.91f, 0.89f, 0.97f, 0.92f));
-        }
-        ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.55f, 0.36f, 0.71f, 0.60f));
-        ImGui::Begin("##floatbtn",
-                     nullptr,
-                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
-                     ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoScrollbar |
-                     ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoInputs |
-                     ImGuiWindowFlags_NoNav);
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        const char* label = S("加载关卡", "Load Level");
-        ImVec2 ts = ImGui::CalcTextSize(label);
-        ImVec2 tp(pos.x + (size.x - ts.x) * 0.5f, pos.y + (size.y - ts.y) * 0.5f);
-        unsigned int col = (g_theme == THEME_DARK)
-            ? IM_COL32(224, 205, 255, 255)
-            : IM_COL32(122, 82, 186, 255);
-        dl->AddText(tp, col, label);
-        ImGui::End();
-        ImGui::PopStyleColor(2);
-        ImGui::PopStyleVar(3);
-
-        // report the rect each frame (flipped to Unity coords); ignored while dragging
-        input_set_button_rect(pos.x, pos.y, pos.x + size.x, pos.y + size.y, w, h);
+        draw_floating_button(w, h);
         return;
     }
 

@@ -18,13 +18,15 @@ struct TouchEvent {
 // Install the input hooks. Call once after libil2cpp.so is loaded.
 bool input_hooks_install();
 
-// Called by the overlay (render thread) each frame:
-//  - set the floating button rect (ImGui coords, y-down). Stored flipped to
-//    Unity touch convention (y-up) for main-thread detection. Ignored while
-//    the user is dragging the button (main thread owns the rect then).
-//  - check if the button was tapped (toggles overlay internally)
-void input_set_button_rect(float x0, float y0, float x1, float y1, float display_w, float display_h);
-void input_get_button_rect(float* x0, float* y0, float* x1, float* y1); // Unity touch coords (y-up)
+enum class ButtonEdge { None, Left, Right, Top, Bottom };
+
+struct FloatingButtonLayout {
+    float x, y, width, height;
+    ButtonEdge edge;
+};
+
+// Update display dimensions and read the button bounds in screen coordinates (y down).
+FloatingButtonLayout input_layout_button(float display_w, float display_h, float width, float height);
 bool input_button_tapped();
 
 // UI open state (set by overlay).
