@@ -103,20 +103,26 @@ bool game_ready() { return g_ready; }
 static void set_int_field(FieldInfo* f, int32_t v) {
     il2cpp.field_static_set_value(f, &v);
 }
-static void set_string_field(FieldInfo* f, const char* v) {
-    if (v) {
-        Il2CppString* s = il2cpp.string_new(v);
-        il2cpp.field_static_set_value(f, &s);
-    } else {
-        void* nullp = nullptr;
-        il2cpp.field_static_set_value(f, &nullp);
-    }
+static void set_string_field(FieldInfo* field, Il2CppString* value) {
+    // This Unity build's reference setter stores the argument as-is, including
+    // nullptr. Taking the address of a local would put a stack pointer in GCS.
+    il2cpp.field_static_set_value(field, value);
 }
 
 bool game_load_level(const char* level_path) {
     if (!game_init()) { LOGE("game: not ready"); return false; }
     renderfix_install();   // in case the first attempt ran before the class existed
     if (!level_path || !level_path[0]) return false;
+
+    void* controller = fn_get_controller();
+    if (!controller) { LOGE("game: no scrController instance"); return false; }
+
+    Il2CppString* path = il2cpp.string_new(level_path);
+    Il2CppString* scene = il2cpp.string_new("scnGame");
+    if (!path || !scene) {
+        LOGE("game: could not allocate level path or scene name");
+        return false;
+    }
 
     // PC leftover state that must be sane before entering scnGame:
     //  - GCS.customLevelIndex = 0
@@ -126,9 +132,9 @@ bool game_load_level(const char* level_path) {
     //  - GCS.customLevelId = null
     //  - GCS.sceneToLoad = "scnGame"    (LoadTargetScene loads it after the wipe)
     set_int_field(fld_customLevelIndex, 0);
-    set_string_field(fld_internalLevelName, level_path);
+    set_string_field(fld_internalLevelName, path);
     set_string_field(fld_customLevelId, nullptr);
-    set_string_field(fld_sceneToLoad, "scnGame");
+    set_string_field(fld_sceneToLoad, scene);
 
     // scrController.LoadCustomLevel sets GCS.customLevelPaths=[path] and
     // triggers StartLoadingScene -> wipe -> scnGame -> LoadAndPlayLevel.
@@ -136,11 +142,7 @@ bool game_load_level(const char* level_path) {
     // void LoadCustomLevel(this, string path, string id, bool fromBundle)):
     // the bool goes in w3, no boxing needed. (il2cpp_value_box proved
     // unreliable on this device/ROM.)
-    void* controller = fn_get_controller();
-    if (!controller) { LOGE("game: no scrController instance"); return false; }
-    Il2CppString* p = il2cpp.string_new(level_path);
-
-    fn_load_custom(controller, p, nullptr, false);
+    fn_load_custom(controller, path, nullptr, false);
     LOGI("game: LoadCustomLevel('%s') issued", level_path);
     return true;
 }
@@ -495,9 +497,7 @@ static bool looks_file_path(void* s) {
 // custom-level path (plain file loading, no sprite-metadata rebuild).
 // Restores the value afterwards.
 //
-// NOTE: il2cpp_field_static_set_value's write barrier mishandles a NULL
-// value (it stores the ADDRESS of our local instead of null - observed on
-// device). Null needs no GC barrier, so we write the static slot directly:
+// This texture hook writes the existing static slot directly:
 // Il2CppClass.static_fields (offset 0xB8) + field offset 0x80.
 static void* g_saved_internal_name = nullptr;
 static void* g_root_internal_name = nullptr; // GC anchor for the raw restore

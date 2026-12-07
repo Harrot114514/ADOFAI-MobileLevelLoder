@@ -96,7 +96,8 @@ Touch 结构体（68 字节）：fingerId@0、position@4(Vector2)、phase@36
   **游戏主线程**（在 `get_touchCount` hook 内执行）；`LoadCustomLevel`、
   `TogglePauseGame` 经 `il2cpp_runtime_invoke` 调用（受控异常不会穿过我们的
   静态 libc++abi 边界）。GCS 静态字段用 `il2cpp_field_static_set_value`
-  （已从反汇编确认其语义：引用类型取 `*(void**)value`）。
+  写入。当前移动端构建的值类型传值地址，引用类型直接传托管对象指针，
+  清空引用时传 `nullptr`。
 - **字体**：内嵌 NotoSansCJK 子集（UI 全部字符，`src/font/font_embedded.h`），
   另尝试合并系统 CJK 字体用于文件名显示。
 
