@@ -780,7 +780,7 @@ static bool ToggleSwitch(const char* label, bool* v, bool allow_click = true) {
     return clicked;
 }
 
-static void draw_game_page() {
+static void draw_game_page(DebugMenuStatus debug_menu) {
     ImGui::Text("%s", S("游戏选项 / Game options", "Game options"));
     ImGui::Spacing();
     if (ToggleSwitch(S("不败模式 (No Fail)", "No Fail"), &g_nofail_setting)) {
@@ -794,6 +794,22 @@ static void draw_game_page() {
 
     ImGui::Spacing();
     ImGui::Separator();
+    ImGui::Spacing();
+
+    ImGui::BeginDisabled(debug_menu == DebugMenuStatus::Pending);
+    if (ImGui::Button(S("打开游戏调试菜单", "Open game debug menu"), ImVec2(-1, 0)) &&
+        !g_cancelled_touch) {
+        game_queue_open_debug_menu();
+        debug_menu = DebugMenuStatus::Pending;
+    }
+    ImGui::EndDisabled();
+    if (debug_menu == DebugMenuStatus::RequiresMainMenu) {
+        ImGui::TextWrapped("%s", S("请返回游戏主界面后再打开调试菜单。",
+                                   "Return to the game's main menu to open the debug menu."));
+    } else if (debug_menu == DebugMenuStatus::Unavailable) {
+        ImGui::TextWrapped("%s", S("无法打开游戏调试菜单。",
+                                   "Could not open the game's debug menu."));
+    }
     ImGui::Spacing();
 
     const char* title = S("确认返回主界面", "Confirm return to main menu");
@@ -1309,7 +1325,7 @@ static void draw_floating_button(float w, float h) {
     draw->AddPolyline(chevron, 3, ink, 1.25f * g_scale);
 }
 
-static void draw_overlay(float w, float h) {
+static void draw_overlay(float w, float h, DebugMenuStatus debug_menu) {
     if (!g_open) {
         g_zip_auto_load = false; // a later-finishing import must ask, not jump
         g_pending_path.clear();  // an unconfirmed load dies with the panel
@@ -1347,7 +1363,7 @@ static void draw_overlay(float w, float h) {
         }
 
         if (g_page == 0) draw_file_browser();
-        else if (g_page == 1) draw_game_page();
+        else if (g_page == 1) draw_game_page(debug_menu);
         else draw_settings_page();
     }
     ImGui::End();
@@ -1411,6 +1427,13 @@ void overlay_render_frame(int fb_w, int fb_h) {
         restore_browser_directory();
     }
 
+    const auto debug_menu = game_poll_debug_menu();
+    if (debug_menu == DebugMenuStatus::Opened) {
+        g_open = false;
+        input_set_ui_open(false);
+        input_queue_resume_overlay_pause();
+    }
+
     using Clock = std::chrono::steady_clock;
     static auto previous_frame = Clock::now();
     const auto now = Clock::now();
@@ -1419,7 +1442,7 @@ void overlay_render_frame(int fb_w, int fb_h) {
     feed_im_touches();
     ImGui_ImplOpenGL3_NewFrame();
     ImGui::NewFrame();
-    draw_overlay((float)fb_w, (float)fb_h);
+    draw_overlay((float)fb_w, (float)fb_h, debug_menu);
     ImGui::Render();
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 }

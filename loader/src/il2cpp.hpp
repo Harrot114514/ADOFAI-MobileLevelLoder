@@ -55,6 +55,7 @@ struct Il2CppApi {
     void (*free)(void*);
     const char* (*class_get_name)(Il2CppClass*);
     void* (*resolve_icall)(const char*); // optional Unity internal call lookup
+    Il2CppObject* (*type_get_object)(const Il2CppType*); // optional managed System.Type lookup
 };
 
 // Resolve the il2cpp API (returns false if libil2cpp.so is not loaded yet).

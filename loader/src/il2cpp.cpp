@@ -43,6 +43,7 @@ static const ApiEntry kApiTable[] = {
     { "il2cpp_thread_attach",             0x1F560E4 },
     { "il2cpp_value_box",                 0x1F56088 },
     { "il2cpp_class_get_type",            0x1F5586C },
+    { "il2cpp_type_get_object",           0x1F56138 },
     { "il2cpp_object_new",                0x1F56064 },
     { "il2cpp_free",                      0x1F55768 },
     { "il2cpp_class_get_name",            0x1F557F0 },
@@ -105,6 +106,8 @@ bool il2cpp_resolve() {
     RESOLVE(class_get_name, "il2cpp_class_get_name");
     il2cpp.resolve_icall = reinterpret_cast<decltype(il2cpp.resolve_icall)>(
         resolve_sym("il2cpp_resolve_icall"));
+    il2cpp.type_get_object = reinterpret_cast<decltype(il2cpp.type_get_object)>(
+        resolve_sym("il2cpp_type_get_object"));
     if (ok) {
         LOGI("il2cpp: API resolved via handle %p", g_il2cpp_handle);
     } else {

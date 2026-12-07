@@ -216,6 +216,50 @@ static bool g_queued_no_fail_val = false;
 static bool g_queued_diff = false;
 static int  g_queued_diff_val = 0;
 static bool g_queued_quit = false;
+static std::atomic<DebugMenuStatus> g_debug_menu{DebugMenuStatus::Idle};
+
+void game_queue_open_debug_menu() {
+    g_debug_menu.store(DebugMenuStatus::Pending);
+}
+
+DebugMenuStatus game_poll_debug_menu() {
+    const auto status = g_debug_menu.load();
+    if (status == DebugMenuStatus::Opened) g_debug_menu.store(DebugMenuStatus::Idle);
+    return status;
+}
+
+static DebugMenuStatus open_debug_menu() {
+    if (fn_is_scn_game()) return DebugMenuStatus::RequiresMainMenu;
+    if (!il2cpp.type_get_object) return DebugMenuStatus::Unavailable;
+    auto* menu_class = il2cpp_find_class("Assembly-CSharp", "MobileMenu", "MobileMenuDebug");
+    auto* object_class = il2cpp_find_class("UnityEngine.CoreModule", "UnityEngine", "Object");
+    if (!menu_class || !object_class) return DebugMenuStatus::Unavailable;
+
+    const auto* enable = il2cpp.class_get_method_from_name(menu_class, "EnableDebug", 0);
+    const auto* find = il2cpp.class_get_method_from_name(object_class, "FindObjectOfType", 2);
+    if (!enable || !find) return DebugMenuStatus::Unavailable;
+    auto* type = il2cpp.type_get_object(il2cpp.class_get_type(menu_class));
+    if (!type) return DebugMenuStatus::Unavailable;
+
+    // Find the current scene's active component afresh. FindObjectOfType takes
+    // a managed System.Type and a Boolean includeInactive.
+    bool include_inactive = false;
+    void* params[] = {type, &include_inactive};
+    Il2CppException* exception = nullptr;
+    auto* menu = il2cpp.runtime_invoke(find, nullptr, params, &exception);
+    if (exception) {
+        LOGE("game: finding MobileMenuDebug threw");
+        return DebugMenuStatus::Unavailable;
+    }
+    if (!menu) return DebugMenuStatus::RequiresMainMenu;
+
+    il2cpp.runtime_invoke(enable, menu, nullptr, &exception);
+    if (exception) {
+        LOGE("game: MobileMenuDebug.EnableDebug threw");
+        return DebugMenuStatus::Unavailable;
+    }
+    return DebugMenuStatus::Opened;
+}
 
 bool game_set_no_fail(bool on) {
     g_queued_no_fail = true;
@@ -289,6 +333,9 @@ void game_apply_queued_options() {
         }
         LOGI("game: deferred menu load (direct, no DOTween.KillAll)");
         ((void (*)(void*))(g_il2cpp_base + 0x45D8190))(il2cpp.string_new("scnMobileMenu"));
+    }
+    if (g_debug_menu.load() == DebugMenuStatus::Pending) {
+        g_debug_menu.store(open_debug_menu());
     }
 }
 

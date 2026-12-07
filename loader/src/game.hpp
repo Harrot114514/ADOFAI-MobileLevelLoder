@@ -47,6 +47,11 @@ void game_apply_queued_options();
 // PC-leftover quit path).
 void game_queue_quit_to_mobile_menu();
 
+enum class DebugMenuStatus { Idle, Pending, Opened, RequiresMainMenu, Unavailable };
+void game_queue_open_debug_menu();
+// Called on the render thread. A successful opening is reported once.
+DebugMenuStatus game_poll_debug_menu();
+
 // Replace a possibly-wrong level path with customLevelPaths[0] when a custom
 // level is pending. Pointer comparison only.
 void* game_fix_level_path(void* path);
