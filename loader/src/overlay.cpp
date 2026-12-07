@@ -333,71 +333,30 @@ static void set_status(int kind, const char* zh, const char* en) {
 
 // -------------------------------------------------------------- settings
 
-static void settings_path(char* out, size_t n) {
-    init_default_dir();
-    snprintf(out, n, "%sfiles/adofai_loader.ini", g_default_dir);
-}
-
 static void load_settings() {
-    char p[1024];
-    settings_path(p, sizeof(p));
-    FILE* f = fopen(p, "r");
-    if (!f) return;
-    char line[PATH_MAX + 128];
-    if (fgets(line, sizeof(line), f)) {
-        char* nl = strchr(line, '\n'); if (nl) *nl = 0;
-        // Legacy settings had the last browsed directory in field 3.
-        // New writes put the last played directory after the header. This
-        // preserves the path verbatim, including pipes and newlines.
-        char* fields[8];
-        int nf = 0;
-        char* tok = line;
-        while (tok && nf < 8) {
-            fields[nf++] = tok;
-            char* nxt = strchr(tok, '|');
-            if (nxt) { *nxt = 0; tok = nxt + 1; }
-            else tok = nullptr;
-        }
-        g_lang = (nf > 0 && strncmp(fields[0], "en", 2) == 0) ? LANG_EN : LANG_ZH;
-        g_theme = (nf > 1 && strncmp(fields[1], "light", 5) == 0) ? THEME_LIGHT : THEME_DARK;
-        if (nf > 2 && fields[2][0] == '/') g_last_level_dir = fields[2];
-        if (nf > 3) g_nofail_setting = (fields[3][0] == '1');
-        if (nf > 4) g_diff_setting = atoi(fields[4]);
-        if (nf > 5) g_show_only_levels = (fields[5][0] == '1');
-        if (g_diff_setting < 0 || g_diff_setting > 2) g_diff_setting = 1;
-        char last_dir[PATH_MAX];
-        size_t bytes = fread(last_dir, 1, sizeof(last_dir), f);
-        if (bytes > 0 && bytes < sizeof(last_dir) && feof(f) && last_dir[0] == '/' &&
-            !memchr(last_dir, '\0', bytes)) {
-            g_last_level_dir.assign(last_dir, bytes);
-        }
-    }
-    fclose(f);
-    // 不败模式每次启动默认关闭（设置仅记忆但不自动应用）
-    g_nofail_setting = false;
-    game_set_no_fail(false);
+    const auto settings = loader_read_settings();
+    g_lang = settings.english ? LANG_EN : LANG_ZH;
+    g_theme = settings.light_theme ? THEME_LIGHT : THEME_DARK;
+    g_last_level_dir = settings.last_level_dir;
+    g_nofail_setting = settings.no_fail;
+    g_custom_autoplay = settings.autoplay;
+    g_diff_setting = settings.difficulty;
+    g_show_only_levels = settings.show_only_levels;
+    game_set_no_fail(g_nofail_setting);
+    game_set_custom_autoplay(g_custom_autoplay);
     game_set_difficulty(g_diff_setting);
 }
 
 static void save_settings() {
-    char p[1024];
-    settings_path(p, sizeof(p));
-    char dir[1024];
-    snprintf(dir, sizeof(dir), "%s", p);
-    char* slash = strrchr(dir, '/');
-    if (slash) { *slash = 0; mkdir(dir, 0777); }
-    std::string tmp = std::string(p) + ".tmp";
-    FILE* f = fopen(tmp.c_str(), "w");
-    if (!f) return;
-    bool written = fprintf(f, "%s|%s||%d|%d|%d\n",
-                          g_lang == LANG_EN ? "en" : "zh",
-                          g_theme == THEME_LIGHT ? "light" : "dark",
-                          g_nofail_setting ? 1 : 0, g_diff_setting,
-                          g_show_only_levels ? 1 : 0) >= 0 &&
-                   fwrite(g_last_level_dir.data(), 1, g_last_level_dir.size(), f) ==
-                       g_last_level_dir.size();
-    if (fclose(f) != 0) written = false;
-    if (!written || rename(tmp.c_str(), p) != 0) unlink(tmp.c_str());
+    auto settings = loader_read_settings();
+    settings.english = g_lang == LANG_EN;
+    settings.light_theme = g_theme == THEME_LIGHT;
+    settings.last_level_dir = g_last_level_dir;
+    settings.no_fail = g_nofail_setting;
+    settings.autoplay = g_custom_autoplay;
+    settings.difficulty = g_diff_setting;
+    settings.show_only_levels = g_show_only_levels;
+    if (!loader_save_settings(settings)) LOGW("overlay: could not save settings");
 }
 
 // -------------------------------------------------------------- fs browse
@@ -830,6 +789,7 @@ static void draw_game_page() {
     }
     if (ToggleSwitch(S("自制谱面自动播放", "Custom level autoplay"), &g_custom_autoplay)) {
         game_set_custom_autoplay(g_custom_autoplay);
+        save_settings();
     }
 
     ImGui::Spacing();

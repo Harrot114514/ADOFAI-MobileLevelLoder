@@ -49,6 +49,7 @@ static const MethodInfo* m_TogglePauseGame = nullptr;   // ()
 
 static bool g_ready = false;
 static bool g_paused_by_us = false;
+static std::atomic<Il2CppString*> g_loader_level_path{nullptr};
 
 static bool resolve_bindings() {
     if (g_ready) return true;
@@ -142,6 +143,7 @@ bool game_load_level(const char* level_path) {
     // void LoadCustomLevel(this, string path, string id, bool fromBundle)):
     // the bool goes in w3, no boxing needed. (il2cpp_value_box proved
     // unreliable on this device/ROM.)
+    g_loader_level_path.store(path);
     fn_load_custom(controller, path, nullptr, false);
     LOGI("game: LoadCustomLevel('%s') issued", level_path);
     return true;
@@ -259,6 +261,7 @@ void game_apply_queued_options() {
         g_queued_quit = false;
         end_custom_autoplay();
         // clear the custom-level state so scnGame won't restart the level
+        g_loader_level_path.store(nullptr);
         if (cls_gcs) {
             void* statics = *(void**)((uint8_t*)cls_gcs + 0xB8);
             if (statics) {
@@ -276,6 +279,7 @@ void game_apply_queued_options() {
         // Do NOT use ADOBase.GoToLevelSelect(): its DOTween.KillAll() walks
         // (and kills) every tween and trips the corrupted-string path -> crash.
         // Clear the custom-level state and load the menu scene directly.
+        g_loader_level_path.store(nullptr);
         if (cls_gcs) {
             void* statics = *(void**)((uint8_t*)cls_gcs + 0xB8);
             if (statics) {
@@ -695,28 +699,34 @@ static const uint64_t RVA_scnGame_LoadLevel        = 0x251E060;
 static const uint64_t RVA_LevelData_LoadLevel      = 0x24BDFA0;
 static const uint64_t RVA_ADOBase_get_isInternalLevel = 0x2412EA0;
 
-// True if a custom level is pending (GCS.customLevelPaths != null).
-static bool game_custom_pending() {
-    if (!g_ready || !fld_customLevelPaths) return false;
+// LoadCustomLevel installs a single-element array containing the exact
+// managed string we pass in. An official level can still use scnGame.
+static Il2CppString* loader_level_path() {
+    auto* expected = g_loader_level_path.load();
+    if (!g_ready || !expected) return nullptr;
     void* paths = nullptr;
     il2cpp.field_static_get_value(fld_customLevelPaths, &paths);
-    return paths != nullptr;
+    if (!paths) return nullptr;
+    auto* array = static_cast<const uint8_t*>(paths);
+    if (*reinterpret_cast<const uintptr_t*>(array + 0x18) != 1 ||
+        *reinterpret_cast<Il2CppString* const*>(array + 0x20) != expected) return nullptr;
+
+    Il2CppString* internal = nullptr;
+    il2cpp.field_static_get_value(fld_internalLevelName, &internal);
+    // Texture loading may temporarily clear the name. A different name
+    // indicates another level, even if the previous array is still around.
+    return !internal || internal == expected ? expected : nullptr;
 }
 
-// If a custom level is pending but the pipeline was handed a different path
-// (e.g. a stale internal-level name), swap in customLevelPaths[0]. Pointer-only
-// comparison: never dereferences the (possibly bogus) incoming string.
+static bool game_custom_pending() {
+    return loader_level_path() != nullptr;
+}
+
 void* game_fix_level_path(void* path) {
-    if (!g_ready || !fld_customLevelPaths) return path;
-    void* paths = nullptr;
-    il2cpp.field_static_get_value(fld_customLevelPaths, &paths);
-    if (!paths) return path;
-    int32_t len = *(int32_t*)((uint8_t*)paths + 0x18); // il2cpp array max_length
-    if (len < 1) return path;
-    void* first = *(void**)((uint8_t*)paths + 0x20);   // element 0 (ref array data)
-    if (first && first != path) {
-        LOGI("game: level path swapped (%p -> %p)", path, first);
-        return first;
+    auto* expected = loader_level_path();
+    if (expected && expected != path) {
+        LOGI("game: level path swapped (%p -> %p)", path, static_cast<void*>(expected));
+        return expected;
     }
     return path;
 }
@@ -841,6 +851,60 @@ extern "C" bool hk_get_isCLSBossLevel_c() {
     return orig_get_isclsbosslevel();
 }
 
+// Android 3.3.1: the native pause handler parses a numeric index in CLS
+// mode. Loader sessions contain one chart, and the only valid index is zero.
+using PauseLevelClick = void (*)(void*, Il2CppString*, bool, bool, const MethodInfo*);
+using ManagedFlag = bool (*)(const MethodInfo*);
+static PauseLevelClick orig_pause_level_click = nullptr;
+static ManagedFlag fn_is_official_level = nullptr;
+
+static bool loader_pause_index(const Il2CppString* level) {
+    if (!level || level->length < 1 || level->length > 10) return false;
+    for (int i = 0; i < level->length; ++i) {
+        if (level->chars[i] != u'0') return false;
+    }
+    return true;
+}
+
+static void hk_pause_level_click(void* self, Il2CppString* level, bool ignore_restart,
+                                 bool ignore_select, const MethodInfo* method) {
+    if (game_custom_pending() && fn_is_scn_game() && !fn_is_official_level(nullptr) &&
+        !loader_pause_index(level)) {
+        LOGW("game: ignored an incompatible pause-menu level selection for a local chart");
+        return;
+    }
+    orig_pause_level_click(self, level, ignore_restart, ignore_select, method);
+}
+
+using LanternsAction = void (*)(void*, const MethodInfo*);
+using GetCustomScene = void* (*)(const MethodInfo*);
+using LevelMetadata = Il2CppString* (*)(void*, const MethodInfo*);
+static LanternsAction orig_lanterns_setup = nullptr;
+static LanternsAction fn_lanterns_hide = nullptr;
+static GetCustomScene fn_get_custom_scene = nullptr;
+static LevelMetadata fn_get_artist = nullptr, fn_get_song = nullptr, fn_get_author = nullptr;
+
+static bool has_text(const Il2CppString* text) {
+    return text && text->length > 0;
+}
+
+static void hk_lanterns_setup(void* self, const MethodInfo* method) {
+    if (game_custom_pending() && fn_is_scn_game() && !fn_is_official_level(nullptr)) {
+        const auto* scene = static_cast<const uint8_t*>(fn_get_custom_scene(nullptr));
+        void* level = scene ? *reinterpret_cast<void* const*>(scene + 0x70) : nullptr;
+        // LevelData.Hash logs an error when all three metadata fields are
+        // empty. The lanterns are optional for a local chart without a hash.
+        if (!level || (!has_text(fn_get_artist(level, nullptr)) &&
+                       !has_text(fn_get_song(level, nullptr)) &&
+                       !has_text(fn_get_author(level, nullptr)))) {
+            fn_lanterns_hide(self, nullptr);
+            LOGI("game: hid endscreen lanterns for a local chart without hash metadata");
+            return;
+        }
+    }
+    orig_lanterns_setup(self, method);
+}
+
 bool game_install_load_level_hooks() {
     if (orig_loadandplay && orig_scngame_loadlevel && orig_leveldata_loadlevel && orig_get_isinternal)
         return true;
@@ -854,6 +918,23 @@ bool game_install_load_level_hooks() {
         orig_any_valid_input = reinterpret_cast<AnyValidInput>(hook_install(
             reinterpret_cast<void*>(g_il2cpp_base + RVA_AnyValidInputWasTriggered),
             reinterpret_cast<void*>(&hk_any_valid_input)));
+    }
+
+    fn_is_official_level = reinterpret_cast<ManagedFlag>(g_il2cpp_base + 0x2412CC0);
+    fn_get_custom_scene = reinterpret_cast<GetCustomScene>(g_il2cpp_base + 0x241FBA4);
+    fn_get_artist = reinterpret_cast<LevelMetadata>(g_il2cpp_base + 0x24BD398);
+    fn_get_song = reinterpret_cast<LevelMetadata>(g_il2cpp_base + 0x24BD40C);
+    fn_get_author = reinterpret_cast<LevelMetadata>(g_il2cpp_base + 0x24BD480);
+    fn_lanterns_hide = reinterpret_cast<LanternsAction>(g_il2cpp_base + 0x2256D84);
+    if (!orig_pause_level_click) {
+        orig_pause_level_click = reinterpret_cast<PauseLevelClick>(hook_install(
+            reinterpret_cast<void*>(g_il2cpp_base + 0x22C270C),  // PauseMenu.UpdateLevelDescriptionAndReload
+            reinterpret_cast<void*>(&hk_pause_level_click)));
+    }
+    if (!orig_lanterns_setup) {
+        orig_lanterns_setup = reinterpret_cast<LanternsAction>(hook_install(
+            reinterpret_cast<void*>(g_il2cpp_base + 0x2256780),  // EndscreenLanterns.Setup
+            reinterpret_cast<void*>(&hk_lanterns_setup)));
     }
 
     orig_concat2 = (pfn_concat2)hook_install(

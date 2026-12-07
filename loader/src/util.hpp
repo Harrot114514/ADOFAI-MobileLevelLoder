@@ -28,6 +28,24 @@ const char* get_data_dir();
 #define LOGW(...) log_line(LOG_WARN, __VA_ARGS__)
 #define LOGE(...) log_line(LOG_ERROR, __VA_ARGS__)
 
+#ifdef __cplusplus
+#include <string>
+
+struct LoaderSettings {
+    bool english = false;
+    bool light_theme = false;
+    bool no_fail = false;
+    bool autoplay = false;
+    bool show_only_levels = true;
+    bool logging = true;
+    int difficulty = 1;
+    std::string last_level_dir;
+};
+
+LoaderSettings loader_read_settings();
+bool loader_save_settings(const LoaderSettings& settings);
+#endif
+
 // Find the base address of a loaded module by name (returns 0 if not loaded).
 uint64_t find_module_base(const char* name);
 
