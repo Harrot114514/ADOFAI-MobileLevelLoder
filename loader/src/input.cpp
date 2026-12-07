@@ -1,8 +1,10 @@
 #include "input.hpp"
 #include "hooks.hpp"
+#include "il2cpp.hpp"
 #include "game.hpp"
 #include "util.hpp"
 #include <string.h>
+#include <algorithm>
 #include <mutex>
 #include <atomic>
 #include <string>
@@ -14,7 +16,7 @@ static const uint64_t RVA_Input_get_touches       = 0x4620818; // static Touch[]
 static const uint64_t RVA_Input_GetMouseButton    = 0x461FD44; // static bool Input.GetMouseButton(int)
 static const uint64_t RVA_Input_GetMouseButtonDown= 0x461FD80;
 static const uint64_t RVA_Input_GetMouseButtonUp  = 0x461FDBC;
-static const uint64_t RVA_Input_get_mousePosition = 0x4620204; // static Vector3 (sret)
+static const uint64_t RVA_Input_get_mousePosition = 0x4620204; // static Vector3 (HFA)
 
 // Touch struct layout (verified in dump): fingerId @0, position @4, phase @36
 #define TOUCH_POS   4
@@ -27,22 +29,21 @@ extern "C" void hk_GetTouch_asm(void);
 
 static std::atomic<bool> g_ui_open{false};
 static std::atomic<bool> g_button_tapped{false};
-static float g_btn[4] = {0, 0, 0, 0};      // floating button rect (Unity touch coords, y-up)
+static FloatingButtonLayout g_btn{};
 static std::mutex g_btn_mutex;
-static float g_display_w = 1080.0f, g_display_h = 2400.0f;
+static float g_display_w = 0.0f, g_display_h = 0.0f;
 
-// floating-button drag state (main thread only)
+// Floating-button gesture and touch consumption share the rect mutex.
 static int32_t g_btn_finger = -1;
 static float g_btn_press_x = 0, g_btn_press_y = 0;
-static float g_btn_origin[4] = {0, 0, 0, 0};
+static float g_btn_origin_x = 0, g_btn_origin_y = 0;
 static bool  g_btn_moved = false;
 
 static std::mutex g_touch_mutex;
 static TouchEvent g_touches[16];
-static int  g_touch_count = 0;
+static int  g_touch_count = -1; // no sample pending for the renderer
 
-static int32_t g_consumed_finger = -1;     // finger being consumed (button tap)
-static std::mutex g_consumed_mutex;
+static int32_t g_consumed_finger = -1;
 
 // main-thread action queue
 static std::mutex g_act_mutex;
@@ -51,7 +52,6 @@ static bool g_pending_pause = false;
 static bool g_pending_resume = false;
 
 typedef int32_t (*pfn_get_touchcount)(void);
-typedef void    (*pfn_get_touch)(int32_t index, void* retbuf);
 typedef bool    (*pfn_get_mouse_button)(int32_t button);
 typedef void*   (*pfn_get_touches)(void);
 
@@ -61,7 +61,8 @@ struct Vec3 { float x, y, z; };
 typedef Vec3    (*pfn_get_mouse_position)(void);
 
 static pfn_get_touchcount   orig_touchcount = nullptr;
-static pfn_get_touch        orig_gettouch   = nullptr;
+static void* raw_gettouch = nullptr;  // trampoline or unpatched managed entry
+static pfn_get_touchcount raw_touchcount = nullptr;
 static pfn_get_mouse_button orig_mouse_btn      = nullptr;
 static pfn_get_mouse_button orig_mouse_btn_down = nullptr;
 static pfn_get_mouse_button orig_mouse_btn_up   = nullptr;
@@ -100,154 +101,198 @@ static void process_main_thread_actions() {
     game_apply_queued_options();
 }
 
-static bool in_button(float x, float y) {
-    std::lock_guard<std::mutex> lk(g_btn_mutex);
-    return x >= g_btn[0] && x <= g_btn[2] && y >= g_btn[1] && y <= g_btn[3];
+static TouchEvent unpack_touch(const uint8_t* raw) {
+    TouchEvent touch;
+    memcpy(&touch.finger, raw, sizeof(touch.finger));
+    memcpy(&touch.x, raw + TOUCH_POS, sizeof(touch.x));
+    memcpy(&touch.y, raw + TOUCH_POS + sizeof(touch.x), sizeof(touch.y));
+    memcpy(&touch.phase, raw + TOUCH_PHASE, sizeof(touch.phase));
+    return touch;
+}
+
+static void dock_button(ButtonEdge edge) {
+    constexpr float visible = 0.40f;
+    g_btn.edge = edge;
+    switch (edge) {
+        case ButtonEdge::Left:   g_btn.x = -g_btn.width * (1.0f - visible); break;
+        case ButtonEdge::Right:  g_btn.x = g_display_w - g_btn.width * visible; break;
+        case ButtonEdge::Top:    g_btn.y = -g_btn.height * (1.0f - visible); break;
+        case ButtonEdge::Bottom: g_btn.y = g_display_h - g_btn.height * visible; break;
+        case ButtonEdge::None:   break;
+    }
+}
+
+static void finish_button_gesture(bool cancelled) {
+    if (g_btn_moved) {
+        const float distances[] = {
+            g_btn.x, g_display_w - g_btn.x - g_btn.width,
+            g_btn.y, g_display_h - g_btn.y - g_btn.height,
+        };
+        const ButtonEdge edges[] = {
+            ButtonEdge::Left, ButtonEdge::Right, ButtonEdge::Top, ButtonEdge::Bottom,
+        };
+        const float* nearest = std::min_element(distances, distances + 4);
+        if (*nearest <= std::min(g_display_w, g_display_h) * 0.10f) {
+            dock_button(edges[nearest - distances]);
+        }
+    } else if (!cancelled) {
+        g_button_tapped.store(true);
+    }
+    g_btn_finger = -1;
+}
+
+static void update_button_drag(float x, float y) {
+    const float dx = x - g_btn_press_x, dy = y - g_btn_press_y;
+    if (dx * dx + dy * dy > 12.0f * 12.0f) g_btn_moved = true;
+    if (!g_btn_moved) return;
+    g_btn.edge = ButtonEdge::None;
+    g_btn.x = std::clamp(g_btn_origin_x + dx, 0.0f, g_display_w - g_btn.width);
+    g_btn.y = std::clamp(g_btn_origin_y + dy, 0.0f, g_display_h - g_btn.height);
+}
+
+using ScreenDimension = int (*)();
+
+struct ScreenGetters {
+    ScreenDimension width;
+    ScreenDimension height;
+};
+
+static ScreenGetters resolve_screen_getters() {
+    if (!il2cpp.resolve_icall) return {};
+    // Use the native entry points registered by Unity. The caller is already
+    // on the game thread and has read a touch from Unity's input system.
+    return {
+        reinterpret_cast<ScreenDimension>(il2cpp.resolve_icall("UnityEngine.Screen::get_width()")),
+        reinterpret_cast<ScreenDimension>(il2cpp.resolve_icall("UnityEngine.Screen::get_height()")),
+    };
+}
+
+static bool route_touch_samples(TouchEvent* touches, int count) {
+    const bool ui_open = g_ui_open.load();
+    int width = 0, height = 0;
+    if (count > 0) {
+        static const ScreenGetters screen = resolve_screen_getters();
+        if (screen.width && screen.height) {
+            width = screen.width();
+            height = screen.height();
+        }
+    }
+    bool consumed = false;
+    {
+        std::lock_guard<std::mutex> lock(g_btn_mutex);
+        const float sx = width > 0 && g_display_w > 0 ? g_display_w / width : 1.0f;
+        const float sy = height > 0 && g_display_h > 0 ? g_display_h / height : 1.0f;
+        bool seen_button_finger = false;
+        bool seen_consumed_finger = false;
+        for (int i = 0; i < count; ++i) {
+            TouchEvent& touch = touches[i];
+            touch.x *= sx;
+            touch.y *= sy;
+            if (ui_open) continue;
+            const float y = g_display_h - touch.y;
+            if (touch.phase == 0 && g_btn_finger < 0 && !g_button_tapped.load() &&
+                g_display_w > 0 && touch.x >= g_btn.x && touch.x <= g_btn.x + g_btn.width &&
+                y >= g_btn.y && y <= g_btn.y + g_btn.height) {
+                g_btn_finger = touch.finger;
+                g_consumed_finger = touch.finger;
+                g_btn_press_x = touch.x;
+                g_btn_press_y = y;
+                g_btn_moved = false;
+                g_btn_origin_x = std::clamp(g_btn.x, 0.0f, g_display_w - g_btn.width);
+                g_btn_origin_y = std::clamp(g_btn.y, 0.0f, g_display_h - g_btn.height);
+            }
+            if (touch.finger == g_btn_finger) {
+                seen_button_finger = true;
+                if (touch.phase != 4) update_button_drag(touch.x, y);
+                if (touch.phase >= 3) finish_button_gesture(touch.phase == 4);
+            }
+            if (touch.finger == g_consumed_finger) seen_consumed_finger = true;
+        }
+        // Some Unity polling paths stop reporting a finger without an Ended
+        // sample. Release the capture so the next gesture can still start.
+        if (!ui_open && g_btn_finger >= 0 && !seen_button_finger) finish_button_gesture(false);
+        if (!seen_consumed_finger) g_consumed_finger = -1;
+        consumed = seen_consumed_finger;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_touch_mutex);
+        if (count == 0 && g_touch_count > 0) {
+            // Keep a pending release across an empty Unity poll.
+            int releases = 0;
+            for (int i = 0; i < g_touch_count; ++i) {
+                if (g_touches[i].phase >= 3) g_touches[releases++] = g_touches[i];
+            }
+            g_touch_count = releases;
+        } else {
+            memcpy(g_touches, touches, sizeof(TouchEvent) * count);
+            g_touch_count = count;
+        }
+    }
+
+    // Managed scene changes can re-enter an input hook on this thread.
+    static thread_local bool processing = false;
+    if (!processing) {
+        processing = true;
+        if (!game_ready()) game_init();
+        if (game_ready()) process_main_thread_actions();
+        processing = false;
+    }
+    return ui_open || consumed;
+}
+
+static bool sample_touch_count(int count) {
+    if (!raw_gettouch || count < 0) return g_ui_open.load();
+    TouchEvent samples[16];
+    const int n = std::min(count, 16);
+    for (int i = 0; i < n; ++i) {
+        uint8_t raw[TOUCH_SIZE];
+        call_get_touch_orig(raw_gettouch, raw, i);
+        samples[i] = unpack_touch(raw);
+    }
+    return route_touch_samples(samples, n);
+}
+
+static bool suppress_mouse_input(int button) {
+    if (button == 0 && raw_touchcount && raw_gettouch) {
+        return sample_touch_count(raw_touchcount());
+    }
+    return g_ui_open.load();
 }
 
 // ---------------------------------------------------------------- hooks
 
 extern "C" int32_t hk_get_touchCount() {
-    int32_t real = orig_touchcount();
-    bool ui_open = g_ui_open.load();
-
-    // Lazy game-bindings init: this hook only runs from managed code on the
-    // game main thread, i.e. the il2cpp runtime is fully up by now.
-    if (!game_ready()) game_init();
-
-    int n = real > 16 ? 16 : real;
-    {
-        std::lock_guard<std::mutex> lk(g_touch_mutex);
-        g_touch_count = n;
-        for (int i = 0; i < n; i++) {
-            uint8_t buf[TOUCH_SIZE + 8];
-            call_get_touch_orig((void*)orig_gettouch, buf, i);
-            TouchEvent& t = g_touches[i];
-            memcpy(&t.x, buf + TOUCH_POS, 4);
-            memcpy(&t.y, buf + TOUCH_POS + 4, 4);
-            memcpy(&t.phase, buf + TOUCH_PHASE, 4);
-            memcpy(&t.finger, buf, 4);
-        }
-    }
-
-    // floating button interaction (overlay closed): a tap toggles the window,
-    // a drag moves the button. The finger is consumed so the game never sees it.
-    if (!ui_open) {
-        for (int i = 0; i < n; i++) {
-            TouchEvent& t = g_touches[i];
-            if (t.phase == 0 && g_btn_finger < 0 && in_button(t.x, t.y)) {
-                std::lock_guard<std::mutex> lk(g_consumed_mutex);
-                g_consumed_finger = t.finger;
-                g_btn_finger = t.finger;
-                g_btn_press_x = t.x;
-                g_btn_press_y = t.y;
-                g_btn_moved = false;
-                std::lock_guard<std::mutex> lk2(g_btn_mutex);
-                memcpy(g_btn_origin, g_btn, sizeof(g_btn));
-                break;
-            }
-            if (t.finger == g_btn_finger) {
-                if (t.phase == 1 || t.phase == 2) { // Moved / Stationary
-                    float dx = t.x - g_btn_press_x;
-                    float dy = t.y - g_btn_press_y;
-                    if (!g_btn_moved && (dx * dx + dy * dy) > 12.0f * 12.0f)
-                        g_btn_moved = true;
-                    if (g_btn_moved) {
-                        std::lock_guard<std::mutex> lk(g_btn_mutex);
-                        g_btn[0] = g_btn_origin[0] + dx;
-                        g_btn[1] = g_btn_origin[1] + dy;
-                        g_btn[2] = g_btn_origin[2] + dx;
-                        g_btn[3] = g_btn_origin[3] + dy;
-                        // clamp to screen (Unity coords: y1 < y0)
-                        float bw = g_btn[2] - g_btn[0], bh = g_btn[3] - g_btn[1];
-                        if (bw < g_display_w) {
-                            if (g_btn[0] < 0) g_btn[0] = 0;
-                            else if (g_btn[0] + bw > g_display_w) g_btn[0] = g_display_w - bw;
-                        } else {
-                            g_btn[0] = 0;
-                        }
-                        g_btn[2] = g_btn[0] + bw;
-                        if (bh < g_display_h) {
-                            if (g_btn[1] < 0) g_btn[1] = 0;
-                            else if (g_btn[1] + bh > g_display_h) g_btn[1] = g_display_h - bh;
-                        } else {
-                            g_btn[1] = 0;
-                        }
-                        g_btn[3] = g_btn[1] + bh;
-                    }
-                } else if (t.phase == 3 || t.phase == 4) { // Ended / Canceled
-                    if (!g_btn_moved) g_button_tapped.store(true);
-                    else {
-                        // floating-ball behavior: near a horizontal edge, tuck
-                        // the button so only ~25% stays visible
-                        std::lock_guard<std::mutex> lk(g_btn_mutex);
-                        float bw = g_btn[2] - g_btn[0];
-                        float visible = bw * 0.25f;
-                        if (g_btn[0] < g_display_w * 0.15f) {
-                            g_btn[0] = -(bw - visible);
-                            g_btn[2] = visible;
-                        } else if (g_btn[2] > g_display_w * 0.85f) {
-                            g_btn[0] = g_display_w - visible;
-                            g_btn[2] = g_display_w + (bw - visible);
-                        }
-                    }
-                    g_btn_finger = -1;
-                }
-            }
-        }
-    }
-
-    process_main_thread_actions();
-
-    // suppression
-    if (ui_open) return 0;
-    {
-        std::lock_guard<std::mutex> lk(g_consumed_mutex);
-        if (g_consumed_finger >= 0) {
-            // Suppress while the finger is still reported by Unity (including
-            // its final Ended frame); clear once it disappears from the list.
-            bool present = false;
-            for (int i = 0; i < n; i++)
-                if (g_touches[i].finger == g_consumed_finger)
-                    present = true;
-            if (!present) g_consumed_finger = -1;
-            else return 0;
-        }
-    }
-    return real;
+    if (!orig_touchcount) return 0;
+    const int count = orig_touchcount();
+    return sample_touch_count(count) ? 0 : count;
 }
 
 extern "C" void hk_GetTouch_c(int32_t index, void* retbuf) {
-    call_get_touch_orig((void*)orig_gettouch, retbuf, index);
-    bool ui_open = g_ui_open.load();
+    if (raw_gettouch) call_get_touch_orig(raw_gettouch, retbuf, index);
     bool consumed = false;
     {
-        std::lock_guard<std::mutex> lk(g_consumed_mutex);
+        std::lock_guard<std::mutex> lock(g_btn_mutex);
         consumed = g_consumed_finger >= 0;
     }
-    if (ui_open || consumed) {
+    if (!raw_gettouch || g_ui_open.load() || consumed) {
         memset(retbuf, 0, TOUCH_SIZE);
-        *(int32_t*)((uint8_t*)retbuf + TOUCH_PHASE) = 4; // Canceled
+        const int32_t cancelled = 4;
+        memcpy(static_cast<uint8_t*>(retbuf) + TOUCH_PHASE, &cancelled, sizeof(cancelled));
     }
 }
 
 extern "C" bool hk_GetMouseButton(int32_t button) {
-    if (!orig_mouse_btn) return false;
-    bool r = orig_mouse_btn(button);
-    if (g_ui_open.load()) return false;
-    return r;
+    const bool pressed = orig_mouse_btn && orig_mouse_btn(button);
+    return suppress_mouse_input(button) ? false : pressed;
 }
 extern "C" bool hk_GetMouseButtonDown(int32_t button) {
-    if (!orig_mouse_btn_down) return false;
-    bool r = orig_mouse_btn_down(button);
-    if (g_ui_open.load()) return false;
-    return r;
+    const bool pressed = orig_mouse_btn_down && orig_mouse_btn_down(button);
+    return suppress_mouse_input(button) ? false : pressed;
 }
 extern "C" bool hk_GetMouseButtonUp(int32_t button) {
-    if (!orig_mouse_btn_up) return false;
-    bool r = orig_mouse_btn_up(button);
-    if (g_ui_open.load()) return false;
-    return r;
+    const bool released = orig_mouse_btn_up && orig_mouse_btn_up(button);
+    return suppress_mouse_input(button) ? false : released;
 }
 extern "C" Vec3 hk_get_mousePosition_c() {
     if (!orig_mouse_pos) return Vec3{0, 0, 0};
@@ -257,13 +302,21 @@ extern "C" Vec3 hk_get_mousePosition_c() {
 }
 
 extern "C" void* hk_get_touches() {
-    if (!orig_get_touches) return nullptr;
-    void* r = orig_get_touches();
-    if (g_ui_open.load() && r) {
-        // il2cpp array: max_length at +0x18 (il2cpp_array_size_t) -> present an empty array
-        *(uint64_t*)((uint8_t*)r + 0x18) = 0;
+    auto* array = orig_get_touches ? static_cast<uint8_t*>(orig_get_touches()) : nullptr;
+    if (!array) return nullptr;
+
+    // Unity's get_touches implementation calls the native input API directly.
+    // Read the array before masking it so it feeds the same overlay path.
+    uint64_t length;
+    memcpy(&length, array + 0x18, sizeof(length));
+    const int n = static_cast<int>(std::min<uint64_t>(length, 16));
+    TouchEvent samples[16];
+    for (int i = 0; i < n; ++i) samples[i] = unpack_touch(array + 0x20 + i * TOUCH_SIZE);
+    if (route_touch_samples(samples, n)) {
+        length = 0;
+        memcpy(array + 0x18, &length, sizeof(length));
     }
-    return r;
+    return array;
 }
 
 // ---------------------------------------------------------------- public
@@ -272,10 +325,13 @@ bool input_hooks_install() {
     if (orig_touchcount) return true; // already installed
     if (!g_il2cpp_base) return false;
 
-    orig_touchcount = (pfn_get_touchcount)hook_install(
-        (void*)(g_il2cpp_base + RVA_Input_get_touchCount), (void*)&hk_get_touchCount);
-    orig_gettouch = (pfn_get_touch)hook_install(
-        (void*)(g_il2cpp_base + RVA_Input_GetTouch), (void*)&hk_GetTouch_asm);
+    void* get_touch = reinterpret_cast<void*>(g_il2cpp_base + RVA_Input_GetTouch);
+    void* touch_trampoline = hook_install(get_touch, reinterpret_cast<void*>(&hk_GetTouch_asm));
+    raw_gettouch = touch_trampoline ? touch_trampoline : get_touch;
+    void* touch_count = reinterpret_cast<void*>(g_il2cpp_base + RVA_Input_get_touchCount);
+    orig_touchcount = reinterpret_cast<pfn_get_touchcount>(
+        hook_install(touch_count, reinterpret_cast<void*>(&hk_get_touchCount)));
+    raw_touchcount = orig_touchcount ? orig_touchcount : reinterpret_cast<pfn_get_touchcount>(touch_count);
     orig_mouse_btn = (pfn_get_mouse_button)hook_install(
         (void*)(g_il2cpp_base + RVA_Input_GetMouseButton), (void*)&hk_GetMouseButton);
     orig_mouse_btn_down = (pfn_get_mouse_button)hook_install(
@@ -287,29 +343,35 @@ bool input_hooks_install() {
     orig_get_touches = (pfn_get_touches)hook_install(
         (void*)(g_il2cpp_base + RVA_Input_get_touches), (void*)&hk_get_touches);
 
-    bool ok = orig_touchcount && orig_gettouch;
-    LOGI("input: hooks %s (tc=%p gt=%p mb=%p mbD=%p mbU=%p mp=%p)",
-         ok ? "ok" : "FAILED",
-         (void*)orig_touchcount, (void*)orig_gettouch, (void*)orig_mouse_btn,
-         (void*)orig_mouse_btn_down, (void*)orig_mouse_btn_up, (void*)orig_mouse_pos);
+    const bool ok = orig_touchcount || orig_get_touches || orig_mouse_btn ||
+                    orig_mouse_btn_down || orig_mouse_btn_up;
+    LOGI("input: hooks %s (count=%p touch=%p array=%p mouse=%p down=%p up=%p)",
+         ok ? "ok" : "FAILED", (void*)orig_touchcount, touch_trampoline,
+         (void*)orig_get_touches, (void*)orig_mouse_btn,
+         (void*)orig_mouse_btn_down, (void*)orig_mouse_btn_up);
     return ok;
 }
 
-void input_set_button_rect(float x0, float y0, float x1, float y1, float display_w, float display_h) {
-    std::lock_guard<std::mutex> lk(g_btn_mutex);
-    if (g_btn_finger >= 0) return; // dragging: main thread owns the rect
+FloatingButtonLayout input_layout_button(float display_w, float display_h, float width, float height) {
+    std::lock_guard<std::mutex> lock(g_btn_mutex);
+    width = std::min(width, display_w);
+    height = std::min(height, display_h);
+    if (g_display_w == display_w && g_display_h == display_h &&
+        g_btn.width == width && g_btn.height == height) return g_btn;
+
+    const float x = g_display_w > 0 ? g_btn.x * display_w / g_display_w : 10.0f;
+    const float y = g_display_h > 0 ? g_btn.y * display_h / g_display_h : 10.0f;
     g_display_w = display_w;
     g_display_h = display_h;
-    // ImGui y-down -> Unity touch y-up
-    g_btn[0] = x0;
-    g_btn[1] = display_h - y1;
-    g_btn[2] = x1;
-    g_btn[3] = display_h - y0;
-}
-
-void input_get_button_rect(float* x0, float* y0, float* x1, float* y1) {
-    std::lock_guard<std::mutex> lk(g_btn_mutex);
-    *x0 = g_btn[0]; *y0 = g_btn[1]; *x1 = g_btn[2]; *y1 = g_btn[3];
+    g_btn.width = width;
+    g_btn.height = height;
+    g_btn.x = std::clamp(x, 0.0f, display_w - width);
+    g_btn.y = std::clamp(y, 0.0f, display_h - height);
+    dock_button(g_btn.edge);
+    // The viewport changed during a gesture. The next press starts from
+    // the new bounds rather than from the old finger origin.
+    g_btn_finger = -1;
+    return g_btn;
 }
 
 bool input_button_tapped() {
@@ -318,8 +380,9 @@ bool input_button_tapped() {
 
 void input_set_ui_open(bool open) {
     {
-        std::lock_guard<std::mutex> lk(g_consumed_mutex);
-        g_consumed_finger = -1;
+        std::lock_guard<std::mutex> lk(g_btn_mutex);
+        if (open) g_btn_finger = -1;
+        else g_consumed_finger = -1;
     }
     g_ui_open.store(open);
 }
@@ -329,7 +392,7 @@ int input_pop_touches(TouchEvent* out, int n) {
     std::lock_guard<std::mutex> lk(g_touch_mutex);
     int c = g_touch_count < n ? g_touch_count : n;
     if (c > 0) memcpy(out, g_touches, sizeof(TouchEvent) * c);
-    g_touch_count = 0;
+    g_touch_count = -1;
     return c;
 }
 
@@ -352,7 +415,8 @@ void input_queue_resume_overlay_pause() {
 void input_test_set_orig(void* touchcount, void* gettouch, void* mb, void* mbd,
                          void* mbu, void* mousepos, void* gettouches) {
     orig_touchcount = (pfn_get_touchcount)touchcount;
-    orig_gettouch = (pfn_get_touch)gettouch;
+    raw_touchcount = orig_touchcount;
+    raw_gettouch = gettouch;
     orig_mouse_btn = (pfn_get_mouse_button)mb;
     orig_mouse_btn_down = (pfn_get_mouse_button)mbd;
     orig_mouse_btn_up = (pfn_get_mouse_button)mbu;

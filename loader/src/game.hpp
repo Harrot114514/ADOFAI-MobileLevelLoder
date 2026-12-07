@@ -33,6 +33,9 @@ bool game_install_load_level_hooks();
 // GCS.internalLevelName is null. Called from the load-level entry hooks.
 void game_force_custom_state();
 
+// Autoplay preference for custom levels. Safe to call from the overlay.
+void game_set_custom_autoplay(bool on);
+
 // NoFail (不败) / difficulty controls. Queued to the game main thread.
 bool game_set_no_fail(bool on);     // returns whether it was applied
 bool game_set_difficulty(int level); // 0=Lenient 1=Normal 2=Strict
@@ -43,6 +46,11 @@ void game_apply_queued_options();
 // Queue a clean quit to the mobile main menu (bypasses the game's own buggy
 // PC-leftover quit path).
 void game_queue_quit_to_mobile_menu();
+
+enum class DebugMenuStatus { Idle, Pending, Opened, RequiresMainMenu, Unavailable };
+void game_queue_open_debug_menu();
+// Called on the render thread. A successful opening is reported once.
+DebugMenuStatus game_poll_debug_menu();
 
 // Replace a possibly-wrong level path with customLevelPaths[0] when a custom
 // level is pending. Pointer comparison only.

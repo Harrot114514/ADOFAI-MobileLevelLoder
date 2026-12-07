@@ -276,7 +276,7 @@ static void import_main(std::string zip_path, std::string root) {
             set_failed(ZIPERR_EXTRACT, j.rel + ": " + err);
             return;
         }
-        if (ends_with_ci(j.rel, ".adofai")) {
+        if (ends_with_ci(j.rel, ".adofai") || ends_with_ci(j.rel, ".adofi")) {
             std::lock_guard<std::mutex> lk(g_mu);
             g_abs.push_back(j.abs);
             g_rel.push_back(j.rel);

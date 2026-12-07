@@ -96,7 +96,8 @@ Touch 结构体（68 字节）：fingerId@0、position@4(Vector2)、phase@36
   **游戏主线程**（在 `get_touchCount` hook 内执行）；`LoadCustomLevel`、
   `TogglePauseGame` 经 `il2cpp_runtime_invoke` 调用（受控异常不会穿过我们的
   静态 libc++abi 边界）。GCS 静态字段用 `il2cpp_field_static_set_value`
-  （已从反汇编确认其语义：引用类型取 `*(void**)value`）。
+  写入。当前移动端构建的值类型传值地址，引用类型直接传托管对象指针，
+  清空引用时传 `nullptr`。
 - **字体**：内嵌 NotoSansCJK 子集（UI 全部字符，`src/font/font_embedded.h`），
   另尝试合并系统 CJK 字体用于文件名显示。
 
@@ -104,5 +105,5 @@ Touch 结构体（68 字节）：fingerId@0、position@4(Vector2)、phase@36
 
 - 仅 arm64（游戏本身即 arm64-only 的 libil2cpp）。
 - 无存储权限时只能浏览游戏自有数据目录（系统限制，非工具限制）。
-- 悬浮按钮依赖游戏每帧轮询 `Input.touchCount`（Unity 旧输入在任何场景都会
-  轮询；个别 Loading 画面可能不响应）。
+- 悬浮按钮从 `Input.touchCount`、`Input.touches` 与旧输入系统的鼠标轮询读取触摸。
+  个别暂停输入轮询的加载画面需要等轮询恢复。

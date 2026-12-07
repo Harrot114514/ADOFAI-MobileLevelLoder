@@ -96,6 +96,23 @@ static bool relocate_one(uint32_t insn, uint64_t src_pc, uint8_t* dst, uint64_t 
     return true;
 }
 
+static size_t page_size() {
+    static const size_t size = static_cast<size_t>(getpagesize());
+    return size;
+}
+
+static uint64_t page_floor(uint64_t address) {
+    return address & ~(static_cast<uint64_t>(page_size()) - 1);
+}
+
+static uint64_t page_ceil(uint64_t address) {
+    return page_floor(address + page_size() - 1);
+}
+
+static size_t trampoline_map_size() {
+    return page_size() > 0x2000 ? page_size() : 0x2000;
+}
+
 // Find a free page near `target` (within +-100MB), preferring the closest.
 static void* alloc_near_page(uint64_t target) {
     const uint64_t RANGE = 100ull * 1024 * 1024;
@@ -120,36 +137,31 @@ static void* alloc_near_page(uint64_t target) {
         for (int j = i + 1; j < n; j++)
             if (ranges[j].s < ranges[i].s) { Range t = ranges[i]; ranges[i] = ranges[j]; ranges[j] = t; }
 
-    // find gap (>= 0x2000) closest to target
+    // Find a page-aligned gap closest to target.
+    const size_t map_size = trampoline_map_size();
     uint64_t best = 0;
     uint64_t best_dist = UINT64_MAX;
-    uint64_t cur = (lo + 0xFFF) & ~0xFFFULL;
+    uint64_t cur = page_ceil(lo);
     for (int i = 0; i < n; i++) {
-        if (ranges[i].s > cur && ranges[i].s - cur >= 0x2000) {
+        if (ranges[i].s > cur && ranges[i].s - cur >= map_size) {
             uint64_t mid = cur + (ranges[i].s - cur) / 2;
             uint64_t d = mid > target ? mid - target : target - mid;
             if (d < best_dist) { best_dist = d; best = cur; }
         }
-        if (ranges[i].e > cur) cur = (ranges[i].e + 0xFFF) & ~0xFFFULL;
+        if (ranges[i].e > cur) cur = page_ceil(ranges[i].e);
     }
-    if (hi - cur >= 0x2000) {
+    if (hi > cur && hi - cur >= map_size) {
         uint64_t mid = cur + (hi - cur) / 2;
         uint64_t d = mid > target ? mid - target : target - mid;
         if (d < best_dist) { best_dist = d; best = cur; }
     }
     if (!best) return nullptr;
 
-    void* p = mmap((void*)best, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC,
+    void* p = mmap((void*)best, map_size, PROT_READ | PROT_WRITE | PROT_EXEC,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
     if (p == MAP_FAILED) return nullptr;
     return p;
 }
-
-struct HookCtx {
-    void*  target;
-    void*  near_page;      // 0x2000 RWX
-    void*  trampoline;     // == near_page + 0x100
-};
 
 // Classify PC-relative instructions (cannot be moved without fixup).
 static bool is_pcrel(uint32_t insn) {
@@ -168,18 +180,20 @@ static bool is_pcrel(uint32_t insn) {
 // Rewrite a single 32-bit instruction at an arbitrary address (used to
 // patch unconditional branches inside game functions).
 void patch_write_u32(void* addr, uint32_t insn) {
-    uint64_t page = (uint64_t)addr & ~0xFFFULL;
-    if (mprotect((void*)page, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+    const uint64_t page = page_floor(reinterpret_cast<uint64_t>(addr));
+    const size_t length = page_ceil(reinterpret_cast<uint64_t>(addr) + sizeof(insn)) - page;
+    if (mprotect((void*)page, length, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
         LOGE("patch: mprotect failed for %p", addr);
         return;
     }
     write32(addr, insn);
     __builtin___clear_cache((char*)addr, (char*)addr + 4);
-    mprotect((void*)page, 0x1000, PROT_READ | PROT_EXEC);
+    mprotect((void*)page, length, PROT_READ | PROT_EXEC);
     LOGI("patch: wrote %08x @ %p", insn, addr);
 }
 
-void* hook_install(void* target, void* handler) {    if (!target || !handler) return nullptr;
+void* hook_install(void* target, void* handler) {
+    if (!target || !handler) return nullptr;
     uint64_t t = (uint64_t)target;
 
     void* np = alloc_near_page(t);
@@ -193,12 +207,13 @@ void* hook_install(void* target, void* handler) {    if (!target || !handler) re
 
     uint8_t* tramp = (uint8_t*)np + 0x100;
     uint32_t insn0 = read32(target);
-    uint64_t page = t & ~0xFFFULL;
-    bool short_patch = !is_pcrel(insn0);
+    const bool short_patch = !is_pcrel(insn0);
+    const uint64_t page = page_floor(t);
+    const size_t length = page_ceil(t + (short_patch ? 4 : 16)) - page;
 
-    if (mprotect((void*)page, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+    if (mprotect((void*)page, length, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
         LOGE("hook: mprotect failed %p", (void*)page);
-        munmap(np, 0x2000);
+        munmap(np, trampoline_map_size());
         return nullptr;
     }
 
@@ -207,32 +222,32 @@ void* hook_install(void* target, void* handler) {    if (!target || !handler) re
         int64_t off = ((int64_t)np - (int64_t)t) >> 2;
         if (off < -(1 << 25) || off >= (1 << 25)) {
             LOGE("hook: veneer out of B range for %p", target);
-            mprotect((void*)page, 0x1000, PROT_READ | PROT_EXEC);
-            munmap(np, 0x2000);
+            mprotect((void*)page, length, PROT_READ | PROT_EXEC);
+            munmap(np, trampoline_map_size());
             return nullptr;
         }
         write32(tramp, insn0);
         uint32_t jb = enc_b(0x14000000, t + 4, (uint64_t)(tramp + 4));
-        if (!jb) { mprotect((void*)page, 0x1000, PROT_READ | PROT_EXEC); munmap(np, 0x2000); return nullptr; }
+        if (!jb) { mprotect((void*)page, length, PROT_READ | PROT_EXEC); munmap(np, trampoline_map_size()); return nullptr; }
         write32(tramp + 4, jb);
         __builtin___clear_cache((char*)tramp, (char*)tramp + 8);
 
         write32(target, 0x14000000 | ((uint32_t)off & 0x03FFFFFF));
         __builtin___clear_cache((char*)target, (char*)target + 4);
-        mprotect((void*)page, 0x1000, PROT_READ | PROT_EXEC);
+        mprotect((void*)page, length, PROT_READ | PROT_EXEC);
     } else {
         // 16-byte patch: relocate the first 4 instructions into the trampoline.
         for (int i = 0; i < 4; i++) {
             uint32_t insn = read32((uint8_t*)target + i * 4);
             if (!relocate_one(insn, t + i * 4, tramp + i * 4, (uint64_t)(tramp + i * 4))) {
                 LOGE("hook: relocate failed at %p insn %08x", (uint8_t*)target + i * 4, insn);
-                mprotect((void*)page, 0x1000, PROT_READ | PROT_EXEC);
-                munmap(np, 0x2000);
+                mprotect((void*)page, length, PROT_READ | PROT_EXEC);
+                munmap(np, trampoline_map_size());
                 return nullptr;
             }
         }
         uint32_t jmp_back = enc_b(0x14000000, t + 16, (uint64_t)(tramp + 16));
-        if (!jmp_back) { mprotect((void*)page, 0x1000, PROT_READ | PROT_EXEC); munmap(np, 0x2000); return nullptr; }
+        if (!jmp_back) { mprotect((void*)page, length, PROT_READ | PROT_EXEC); munmap(np, trampoline_map_size()); return nullptr; }
         write32(tramp + 16, jmp_back);
         __builtin___clear_cache((char*)tramp, (char*)tramp + 20);
 
@@ -240,7 +255,7 @@ void* hook_install(void* target, void* handler) {    if (!target || !handler) re
         write32((uint8_t*)target + 4, 0xD61F0200);
         write64((uint8_t*)target + 8, (uint64_t)np);
         __builtin___clear_cache((char*)target, (char*)target + 16);
-        mprotect((void*)page, 0x1000, PROT_READ | PROT_EXEC);
+        mprotect((void*)page, length, PROT_READ | PROT_EXEC);
     }
 
     LOGI("hook: installed %p -> %p (tramp %p, %s)", target, handler, tramp,

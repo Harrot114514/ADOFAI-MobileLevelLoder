@@ -1,8 +1,10 @@
 #include "game.hpp"
 #include "renderfix.hpp"
 #include "hooks.hpp"
+#include "input.hpp"
 #include "il2cpp.hpp"
 #include "util.hpp"
+#include <atomic>
 #include <string.h>
 #include <time.h>
 
@@ -47,6 +49,7 @@ static const MethodInfo* m_TogglePauseGame = nullptr;   // ()
 
 static bool g_ready = false;
 static bool g_paused_by_us = false;
+static std::atomic<Il2CppString*> g_loader_level_path{nullptr};
 
 static bool resolve_bindings() {
     if (g_ready) return true;
@@ -101,20 +104,26 @@ bool game_ready() { return g_ready; }
 static void set_int_field(FieldInfo* f, int32_t v) {
     il2cpp.field_static_set_value(f, &v);
 }
-static void set_string_field(FieldInfo* f, const char* v) {
-    if (v) {
-        Il2CppString* s = il2cpp.string_new(v);
-        il2cpp.field_static_set_value(f, &s);
-    } else {
-        void* nullp = nullptr;
-        il2cpp.field_static_set_value(f, &nullp);
-    }
+static void set_string_field(FieldInfo* field, Il2CppString* value) {
+    // This Unity build's reference setter stores the argument as-is, including
+    // nullptr. Taking the address of a local would put a stack pointer in GCS.
+    il2cpp.field_static_set_value(field, value);
 }
 
 bool game_load_level(const char* level_path) {
     if (!game_init()) { LOGE("game: not ready"); return false; }
     renderfix_install();   // in case the first attempt ran before the class existed
     if (!level_path || !level_path[0]) return false;
+
+    void* controller = fn_get_controller();
+    if (!controller) { LOGE("game: no scrController instance"); return false; }
+
+    Il2CppString* path = il2cpp.string_new(level_path);
+    Il2CppString* scene = il2cpp.string_new("scnGame");
+    if (!path || !scene) {
+        LOGE("game: could not allocate level path or scene name");
+        return false;
+    }
 
     // PC leftover state that must be sane before entering scnGame:
     //  - GCS.customLevelIndex = 0
@@ -124,9 +133,9 @@ bool game_load_level(const char* level_path) {
     //  - GCS.customLevelId = null
     //  - GCS.sceneToLoad = "scnGame"    (LoadTargetScene loads it after the wipe)
     set_int_field(fld_customLevelIndex, 0);
-    set_string_field(fld_internalLevelName, level_path);
+    set_string_field(fld_internalLevelName, path);
     set_string_field(fld_customLevelId, nullptr);
-    set_string_field(fld_sceneToLoad, "scnGame");
+    set_string_field(fld_sceneToLoad, scene);
 
     // scrController.LoadCustomLevel sets GCS.customLevelPaths=[path] and
     // triggers StartLoadingScene -> wipe -> scnGame -> LoadAndPlayLevel.
@@ -134,11 +143,8 @@ bool game_load_level(const char* level_path) {
     // void LoadCustomLevel(this, string path, string id, bool fromBundle)):
     // the bool goes in w3, no boxing needed. (il2cpp_value_box proved
     // unreliable on this device/ROM.)
-    void* controller = fn_get_controller();
-    if (!controller) { LOGE("game: no scrController instance"); return false; }
-    Il2CppString* p = il2cpp.string_new(level_path);
-
-    fn_load_custom(controller, p, nullptr, false);
+    g_loader_level_path.store(path);
+    fn_load_custom(controller, path, nullptr, false);
     LOGI("game: LoadCustomLevel('%s') issued", level_path);
     return true;
 }
@@ -146,6 +152,60 @@ bool game_load_level(const char* level_path) {
 bool game_in_gameplay_scene() {
     if (!game_init()) return false;
     return fn_is_scn_game();
+}
+
+// Native autoplay for custom levels. The render thread publishes only the
+// preference; the game thread owns the current level and the managed flag.
+static constexpr uint64_t RVA_RDC_get_auto = 0x22A2444;
+static constexpr uint64_t RVA_RDC_set_auto = 0x22A2460;
+static constexpr uint64_t RVA_AnyValidInputWasTriggered = 0x2552950;
+// Return address after WaitForStartCo.MoveNext calls AnyValidInputWasTriggered.
+static constexpr uint64_t RVA_WaitForStart_after_input = 0x254F980;
+
+static std::atomic<bool> g_autoplay_requested{false};
+static bool g_autoplay_custom_level = false;
+static bool g_autoplay_applied = false;
+static bool g_previous_auto = false;
+
+static bool game_custom_pending(); // defined with the level-load hooks below
+
+void game_set_custom_autoplay(bool on) {
+    g_autoplay_requested.store(on);
+}
+
+static void set_native_autoplay(bool on) {
+    using GetAuto = bool (*)(const MethodInfo*);
+    using SetAuto = void (*)(bool, const MethodInfo*);
+    auto get_auto = reinterpret_cast<GetAuto>(g_il2cpp_base + RVA_RDC_get_auto);
+    auto set_auto = reinterpret_cast<SetAuto>(g_il2cpp_base + RVA_RDC_set_auto);
+    if (on) {
+        if (!g_autoplay_applied) g_previous_auto = get_auto(nullptr);
+        set_auto(true, nullptr);
+    } else if (g_autoplay_applied) {
+        set_auto(g_previous_auto, nullptr);
+    }
+    if (on != g_autoplay_applied) LOGI("game: custom autoplay %s", on ? "on" : "off");
+    g_autoplay_applied = on;
+}
+
+static void end_custom_autoplay() {
+    g_autoplay_custom_level = false;
+    set_native_autoplay(false);
+}
+
+using AnyValidInput = bool (*)(void*, const MethodInfo*);
+static AnyValidInput orig_any_valid_input = nullptr;
+
+static bool hk_any_valid_input(void* self, const MethodInfo* method) {
+    // Satisfy only the initial start prompt. Other callers handle gameplay
+    // and retry input and must continue to read the player's actual taps.
+    auto caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (caller == g_il2cpp_base + RVA_WaitForStart_after_input &&
+        g_autoplay_applied && g_autoplay_requested.load() && !input_ui_open()) {
+        void* controller = fn_get_controller();
+        if (controller && !fn_get_paused(controller)) return true;
+    }
+    return orig_any_valid_input(self, method);
 }
 
 // ------------------------------------------------------------------ NoFail / difficulty
@@ -156,6 +216,50 @@ static bool g_queued_no_fail_val = false;
 static bool g_queued_diff = false;
 static int  g_queued_diff_val = 0;
 static bool g_queued_quit = false;
+static std::atomic<DebugMenuStatus> g_debug_menu{DebugMenuStatus::Idle};
+
+void game_queue_open_debug_menu() {
+    g_debug_menu.store(DebugMenuStatus::Pending);
+}
+
+DebugMenuStatus game_poll_debug_menu() {
+    const auto status = g_debug_menu.load();
+    if (status == DebugMenuStatus::Opened) g_debug_menu.store(DebugMenuStatus::Idle);
+    return status;
+}
+
+static DebugMenuStatus open_debug_menu() {
+    if (fn_is_scn_game()) return DebugMenuStatus::RequiresMainMenu;
+    if (!il2cpp.type_get_object) return DebugMenuStatus::Unavailable;
+    auto* menu_class = il2cpp_find_class("Assembly-CSharp", "MobileMenu", "MobileMenuDebug");
+    auto* object_class = il2cpp_find_class("UnityEngine.CoreModule", "UnityEngine", "Object");
+    if (!menu_class || !object_class) return DebugMenuStatus::Unavailable;
+
+    const auto* enable = il2cpp.class_get_method_from_name(menu_class, "EnableDebug", 0);
+    const auto* find = il2cpp.class_get_method_from_name(object_class, "FindObjectOfType", 2);
+    if (!enable || !find) return DebugMenuStatus::Unavailable;
+    auto* type = il2cpp.type_get_object(il2cpp.class_get_type(menu_class));
+    if (!type) return DebugMenuStatus::Unavailable;
+
+    // Find the current scene's active component afresh. FindObjectOfType takes
+    // a managed System.Type and a Boolean includeInactive.
+    bool include_inactive = false;
+    void* params[] = {type, &include_inactive};
+    Il2CppException* exception = nullptr;
+    auto* menu = il2cpp.runtime_invoke(find, nullptr, params, &exception);
+    if (exception) {
+        LOGE("game: finding MobileMenuDebug threw");
+        return DebugMenuStatus::Unavailable;
+    }
+    if (!menu) return DebugMenuStatus::RequiresMainMenu;
+
+    il2cpp.runtime_invoke(enable, menu, nullptr, &exception);
+    if (exception) {
+        LOGE("game: MobileMenuDebug.EnableDebug threw");
+        return DebugMenuStatus::Unavailable;
+    }
+    return DebugMenuStatus::Opened;
+}
 
 bool game_set_no_fail(bool on) {
     g_queued_no_fail = true;
@@ -171,6 +275,13 @@ bool game_set_difficulty(int level) {
 }
 
 void game_apply_queued_options() {
+    if (g_autoplay_custom_level && (!fn_is_scn_game() || !game_custom_pending())) {
+        end_custom_autoplay();
+    }
+    if (g_autoplay_custom_level) {
+        bool on = g_autoplay_requested.load();
+        if (on != g_autoplay_applied) set_native_autoplay(on);
+    }
     if (g_queued_no_fail) {
         g_queued_no_fail = false;
         if (fld_useNoFail) {
@@ -192,7 +303,9 @@ void game_apply_queued_options() {
     }
     if (g_queued_quit) {
         g_queued_quit = false;
+        end_custom_autoplay();
         // clear the custom-level state so scnGame won't restart the level
+        g_loader_level_path.store(nullptr);
         if (cls_gcs) {
             void* statics = *(void**)((uint8_t*)cls_gcs + 0xB8);
             if (statics) {
@@ -210,6 +323,7 @@ void game_apply_queued_options() {
         // Do NOT use ADOBase.GoToLevelSelect(): its DOTween.KillAll() walks
         // (and kills) every tween and trips the corrupted-string path -> crash.
         // Clear the custom-level state and load the menu scene directly.
+        g_loader_level_path.store(nullptr);
         if (cls_gcs) {
             void* statics = *(void**)((uint8_t*)cls_gcs + 0xB8);
             if (statics) {
@@ -219,6 +333,9 @@ void game_apply_queued_options() {
         }
         LOGI("game: deferred menu load (direct, no DOTween.KillAll)");
         ((void (*)(void*))(g_il2cpp_base + 0x45D8190))(il2cpp.string_new("scnMobileMenu"));
+    }
+    if (g_debug_menu.load() == DebugMenuStatus::Pending) {
+        g_debug_menu.store(open_debug_menu());
     }
 }
 
@@ -296,8 +413,6 @@ static void game_install_diag_hooks() {
 // level loads silently and the corrupted-string code never runs.
 static const uint64_t RVA_scnGame_ReloadSong         = 0x251F9D4; // void ReloadSong(bool force)
 static const uint64_t RVA_scnGame_ReloadCustomSounds = 0x2520ED4; // void ReloadCustomSounds(bool force)
-
-static bool game_custom_pending(); // defined below
 
 typedef void (*pfn_void_bool)(void* self, bool force);
 static pfn_void_bool orig_reloadsong = nullptr;
@@ -433,9 +548,7 @@ static bool looks_file_path(void* s) {
 // custom-level path (plain file loading, no sprite-metadata rebuild).
 // Restores the value afterwards.
 //
-// NOTE: il2cpp_field_static_set_value's write barrier mishandles a NULL
-// value (it stores the ADDRESS of our local instead of null - observed on
-// device). Null needs no GC barrier, so we write the static slot directly:
+// This texture hook writes the existing static slot directly:
 // Il2CppClass.static_fields (offset 0xB8) + field offset 0x80.
 static void* g_saved_internal_name = nullptr;
 static void* g_root_internal_name = nullptr; // GC anchor for the raw restore
@@ -587,6 +700,7 @@ static bool scene_is_scncls(void* name) {
 // it from the main-thread action processor instead (next frame, outside the
 // tween callback stack).
 static void go_to_level_select() {
+    end_custom_autoplay();
     g_queued_goto_menu_fwd = true;
     static uint64_t last = 0;
     uint64_t now = monotonic_ms();
@@ -632,28 +746,34 @@ static const uint64_t RVA_scnGame_LoadLevel        = 0x251E060;
 static const uint64_t RVA_LevelData_LoadLevel      = 0x24BDFA0;
 static const uint64_t RVA_ADOBase_get_isInternalLevel = 0x2412EA0;
 
-// True if a custom level is pending (GCS.customLevelPaths != null).
-static bool game_custom_pending() {
-    if (!g_ready || !fld_customLevelPaths) return false;
+// LoadCustomLevel installs a single-element array containing the exact
+// managed string we pass in. An official level can still use scnGame.
+static Il2CppString* loader_level_path() {
+    auto* expected = g_loader_level_path.load();
+    if (!g_ready || !expected) return nullptr;
     void* paths = nullptr;
     il2cpp.field_static_get_value(fld_customLevelPaths, &paths);
-    return paths != nullptr;
+    if (!paths) return nullptr;
+    auto* array = static_cast<const uint8_t*>(paths);
+    if (*reinterpret_cast<const uintptr_t*>(array + 0x18) != 1 ||
+        *reinterpret_cast<Il2CppString* const*>(array + 0x20) != expected) return nullptr;
+
+    Il2CppString* internal = nullptr;
+    il2cpp.field_static_get_value(fld_internalLevelName, &internal);
+    // Texture loading may temporarily clear the name. A different name
+    // indicates another level, even if the previous array is still around.
+    return !internal || internal == expected ? expected : nullptr;
 }
 
-// If a custom level is pending but the pipeline was handed a different path
-// (e.g. a stale internal-level name), swap in customLevelPaths[0]. Pointer-only
-// comparison: never dereferences the (possibly bogus) incoming string.
+static bool game_custom_pending() {
+    return loader_level_path() != nullptr;
+}
+
 void* game_fix_level_path(void* path) {
-    if (!g_ready || !fld_customLevelPaths) return path;
-    void* paths = nullptr;
-    il2cpp.field_static_get_value(fld_customLevelPaths, &paths);
-    if (!paths) return path;
-    int32_t len = *(int32_t*)((uint8_t*)paths + 0x18); // il2cpp array max_length
-    if (len < 1) return path;
-    void* first = *(void**)((uint8_t*)paths + 0x20);   // element 0 (ref array data)
-    if (first && first != path) {
-        LOGI("game: level path swapped (%p -> %p)", path, first);
-        return first;
+    auto* expected = loader_level_path();
+    if (expected && expected != path) {
+        LOGI("game: level path swapped (%p -> %p)", path, static_cast<void*>(expected));
+        return expected;
     }
     return path;
 }
@@ -698,7 +818,12 @@ static void game_set_current_song_key(void* self) {
 }
 
 extern "C" bool hk_LoadAndPlayLevel_c(void* self, void* path) {
+    g_autoplay_custom_level = game_custom_pending() && fn_is_scn_game();
+    // The controller resets RDC.auto while the scene starts. Apply it here
+    // before scnGame.Play reads it, including when the player retries a level.
+    set_native_autoplay(g_autoplay_custom_level && g_autoplay_requested.load());
     bool r = orig_loadandplay(self, game_fix_level_path(path));
+    if (!r) end_custom_autoplay();
     game_set_current_song_key(self);
     return r;
 }
@@ -773,12 +898,91 @@ extern "C" bool hk_get_isCLSBossLevel_c() {
     return orig_get_isclsbosslevel();
 }
 
+// Android 3.3.1: the native pause handler parses a numeric index in CLS
+// mode. Loader sessions contain one chart, and the only valid index is zero.
+using PauseLevelClick = void (*)(void*, Il2CppString*, bool, bool, const MethodInfo*);
+using ManagedFlag = bool (*)(const MethodInfo*);
+static PauseLevelClick orig_pause_level_click = nullptr;
+static ManagedFlag fn_is_official_level = nullptr;
+
+static bool loader_pause_index(const Il2CppString* level) {
+    if (!level || level->length < 1 || level->length > 10) return false;
+    for (int i = 0; i < level->length; ++i) {
+        if (level->chars[i] != u'0') return false;
+    }
+    return true;
+}
+
+static void hk_pause_level_click(void* self, Il2CppString* level, bool ignore_restart,
+                                 bool ignore_select, const MethodInfo* method) {
+    if (game_custom_pending() && fn_is_scn_game() && !fn_is_official_level(nullptr) &&
+        !loader_pause_index(level)) {
+        LOGW("game: ignored an incompatible pause-menu level selection for a local chart");
+        return;
+    }
+    orig_pause_level_click(self, level, ignore_restart, ignore_select, method);
+}
+
+using LanternsAction = void (*)(void*, const MethodInfo*);
+using GetCustomScene = void* (*)(const MethodInfo*);
+using LevelMetadata = Il2CppString* (*)(void*, const MethodInfo*);
+static LanternsAction orig_lanterns_setup = nullptr;
+static LanternsAction fn_lanterns_hide = nullptr;
+static GetCustomScene fn_get_custom_scene = nullptr;
+static LevelMetadata fn_get_artist = nullptr, fn_get_song = nullptr, fn_get_author = nullptr;
+
+static bool has_text(const Il2CppString* text) {
+    return text && text->length > 0;
+}
+
+static void hk_lanterns_setup(void* self, const MethodInfo* method) {
+    if (game_custom_pending() && fn_is_scn_game() && !fn_is_official_level(nullptr)) {
+        const auto* scene = static_cast<const uint8_t*>(fn_get_custom_scene(nullptr));
+        void* level = scene ? *reinterpret_cast<void* const*>(scene + 0x70) : nullptr;
+        // LevelData.Hash logs an error when all three metadata fields are
+        // empty. The lanterns are optional for a local chart without a hash.
+        if (!level || (!has_text(fn_get_artist(level, nullptr)) &&
+                       !has_text(fn_get_song(level, nullptr)) &&
+                       !has_text(fn_get_author(level, nullptr)))) {
+            fn_lanterns_hide(self, nullptr);
+            LOGI("game: hid endscreen lanterns for a local chart without hash metadata");
+            return;
+        }
+    }
+    orig_lanterns_setup(self, method);
+}
+
 bool game_install_load_level_hooks() {
     if (orig_loadandplay && orig_scngame_loadlevel && orig_leveldata_loadlevel && orig_get_isinternal)
         return true;
     if (!g_il2cpp_base) return false;
 
     game_install_diag_hooks();
+
+    if (!orig_any_valid_input) {
+        // The scoped start hook is optional. If installation fails, the
+        // normal start prompt still works with native autoplay.
+        orig_any_valid_input = reinterpret_cast<AnyValidInput>(hook_install(
+            reinterpret_cast<void*>(g_il2cpp_base + RVA_AnyValidInputWasTriggered),
+            reinterpret_cast<void*>(&hk_any_valid_input)));
+    }
+
+    fn_is_official_level = reinterpret_cast<ManagedFlag>(g_il2cpp_base + 0x2412CC0);
+    fn_get_custom_scene = reinterpret_cast<GetCustomScene>(g_il2cpp_base + 0x241FBA4);
+    fn_get_artist = reinterpret_cast<LevelMetadata>(g_il2cpp_base + 0x24BD398);
+    fn_get_song = reinterpret_cast<LevelMetadata>(g_il2cpp_base + 0x24BD40C);
+    fn_get_author = reinterpret_cast<LevelMetadata>(g_il2cpp_base + 0x24BD480);
+    fn_lanterns_hide = reinterpret_cast<LanternsAction>(g_il2cpp_base + 0x2256D84);
+    if (!orig_pause_level_click) {
+        orig_pause_level_click = reinterpret_cast<PauseLevelClick>(hook_install(
+            reinterpret_cast<void*>(g_il2cpp_base + 0x22C270C),  // PauseMenu.UpdateLevelDescriptionAndReload
+            reinterpret_cast<void*>(&hk_pause_level_click)));
+    }
+    if (!orig_lanterns_setup) {
+        orig_lanterns_setup = reinterpret_cast<LanternsAction>(hook_install(
+            reinterpret_cast<void*>(g_il2cpp_base + 0x2256780),  // EndscreenLanterns.Setup
+            reinterpret_cast<void*>(&hk_lanterns_setup)));
+    }
 
     orig_concat2 = (pfn_concat2)hook_install(
         (void*)(g_il2cpp_base + RVA_string_Concat2), (void*)&hk_concat2_c);
