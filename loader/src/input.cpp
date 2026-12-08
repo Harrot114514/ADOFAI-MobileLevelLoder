@@ -1,4 +1,6 @@
 #include "input.hpp"
+#include "text_input.hpp"
+#include "sysinfo.hpp"
 #include "hooks.hpp"
 #include "game.hpp"
 #include "util.hpp"
@@ -98,6 +100,8 @@ static void process_main_thread_actions() {
         }
     }
     game_apply_queued_options();
+    ti_tick();                 // 系统键盘：打开/轮询/收文本（必须主线程）
+    si_refresh();              // 环境信息（首次取 Unity 版本，需主线程）
 }
 
 static bool in_button(float x, float y) {
