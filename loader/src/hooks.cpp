@@ -98,7 +98,11 @@ static bool relocate_one(uint32_t insn, uint64_t src_pc, uint8_t* dst, uint64_t 
 
 // Find a free page near `target` (within +-100MB), preferring the closest.
 static void* alloc_near_page(uint64_t target) {
-    const uint64_t RANGE = 100ull * 1024 * 1024;
+    // AArch64 B has a signed 26-bit word offset => +-128 MiB. Use almost
+    // all of it: on some launches the tighter window is fully mapped.
+    const uint64_t MAXB  = 127ull * 1024 * 1024;
+    const uint64_t RANGE = MAXB;
+    const uint64_t PAGE  = 0x1000;
     uint64_t lo = (target > RANGE) ? (target - RANGE) : 0x10000;
     uint64_t hi = target + RANGE;
 
@@ -115,34 +119,55 @@ static void* alloc_near_page(uint64_t target) {
         ranges[n].s = s; ranges[n].e = e; n++;
     }
     fclose(f);
-    // sort by start
     for (int i = 0; i < n; i++)
         for (int j = i + 1; j < n; j++)
             if (ranges[j].s < ranges[i].s) { Range t = ranges[i]; ranges[i] = ranges[j]; ranges[j] = t; }
 
-    // find gap (>= 0x2000) closest to target
-    uint64_t best = 0;
-    uint64_t best_dist = UINT64_MAX;
-    uint64_t cur = (lo + 0xFFF) & ~0xFFFULL;
-    for (int i = 0; i < n; i++) {
-        if (ranges[i].s > cur && ranges[i].s - cur >= 0x2000) {
-            uint64_t mid = cur + (ranges[i].s - cur) / 2;
-            uint64_t d = mid > target ? mid - target : target - mid;
-            if (d < best_dist) { best_dist = d; best = cur; }
-        }
-        if (ranges[i].e > cur) cur = (ranges[i].e + 0xFFF) & ~0xFFFULL;
-    }
-    if (hi - cur >= 0x2000) {
-        uint64_t mid = cur + (hi - cur) / 2;
-        uint64_t d = mid > target ? mid - target : target - mid;
-        if (d < best_dist) { best_dist = d; best = cur; }
-    }
-    if (!best) return nullptr;
+    // Collect every gap (>= 0x2000) in the window, then try them nearest-first.
+    // A single MAP_FIXED_NOREPLACE attempt used to be enough, but on some
+    // launches the nearest gap lands in a region the kernel refuses (reserved /
+    // already claimed by the linker), which silently disabled every hook that
+    // needs a veneer.
+    struct Cand { uint64_t addr, dist; };
+    static Cand cands[128];
+    int nc = 0;
+    auto consider = [&](uint64_t addr) {
+        if (nc >= 128) return;
+        uint64_t mid = addr + PAGE / 2;
+        cands[nc].addr = addr;
+        cands[nc].dist = (mid > target) ? (mid - target) : (target - mid);
+        nc++;
+    };
 
-    void* p = mmap((void*)best, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    if (p == MAP_FAILED) return nullptr;
-    return p;
+    uint64_t cur = (lo + PAGE - 1) & ~(PAGE - 1);
+    for (int i = 0; i < n; i++) {
+        if (ranges[i].s > cur && ranges[i].s - cur >= 0x2000) consider(cur);
+        if (ranges[i].e > cur) cur = (ranges[i].e + PAGE - 1) & ~(PAGE - 1);
+    }
+    if (hi > cur && hi - cur >= 0x2000) consider(cur);
+
+    for (int i = 0; i < nc; i++)
+        for (int j = i + 1; j < nc; j++)
+            if (cands[j].dist < cands[i].dist) { Cand t = cands[i]; cands[i] = cands[j]; cands[j] = t; }
+
+    for (int i = 0; i < nc; i++) {
+        void* p = mmap((void*)cands[i].addr, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (p != MAP_FAILED) {
+            // Some kernels treat MAP_FIXED_NOREPLACE as a hint; make sure we
+            // really got a page inside the B range, otherwise try the next one.
+            int64_t d = (int64_t)(uint64_t)p - (int64_t)target;
+            if (d > -(int64_t)MAXB && d < (int64_t)MAXB) {
+                if (i > 0) LOGI("hook: veneer page from candidate #%d (dist %llu KB)",
+                                i, (unsigned long long)(cands[i].dist / 1024));
+                return p;
+            }
+            munmap(p, 0x2000);
+        }
+    }
+    LOGE("hook: no usable veneer page near 0x%llx (tried %d gaps)",
+         (unsigned long long)target, nc);
+    return nullptr;
 }
 
 struct HookCtx {
@@ -179,24 +204,40 @@ void patch_write_u32(void* addr, uint32_t insn) {
     LOGI("patch: wrote %08x @ %p", insn, addr);
 }
 
-void* hook_install(void* target, void* handler) {    if (!target || !handler) return nullptr;
+void* hook_install(void* target, void* handler) {
+    if (!target || !handler) return nullptr;
     uint64_t t = (uint64_t)target;
 
     void* np = alloc_near_page(t);
-    if (!np) { LOGE("hook: no near page for %p", target); return nullptr; }
+    bool far = false;
+    if (!np) {
+        // No free page inside the +-128 MiB branch window (the ART heap
+        // reservation often covers the whole window). Fall back to a page
+        // anywhere and use 16-byte absolute jumps on both sides.
+        np = mmap(nullptr, 0x2000, PROT_READ | PROT_WRITE | PROT_EXEC,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (np == MAP_FAILED) {
+            LOGE("hook: no page at all for %p", target);
+            return nullptr;
+        }
+        far = true;
+        LOGW("hook: no near page for %p, far trampoline at %p", target, np);
+    }
 
-    // veneer at np+0: LDR X16,#8 ; BR X16 ; .quad handler
-    write32(np, 0x58000050);                 // ldr x16, #8
-    write32((uint8_t*)np + 4, 0xD61F0200);   // br x16
+    // veneer at np+0: ldr x16,#8 ; br x16 ; .quad handler
+    write32(np, 0x58000050);
+    write32((uint8_t*)np + 4, 0xD61F0200);
     write64((uint8_t*)np + 8, (uint64_t)handler);
     __builtin___clear_cache((char*)np, (char*)np + 16);
 
     uint8_t* tramp = (uint8_t*)np + 0x100;
     uint32_t insn0 = read32(target);
     uint64_t page = t & ~0xFFFULL;
-    bool short_patch = !is_pcrel(insn0);
+    bool short_patch = !is_pcrel(insn0) && !far;
 
-    if (mprotect((void*)page, 0x1000, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
+    // a 16-byte patch can straddle a page boundary
+    size_t prot_len = short_patch ? 0x1000 : 0x2000;
+    if (mprotect((void*)page, prot_len, PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
         LOGE("hook: mprotect failed %p", (void*)page);
         munmap(np, 0x2000);
         return nullptr;
@@ -207,43 +248,52 @@ void* hook_install(void* target, void* handler) {    if (!target || !handler) re
         int64_t off = ((int64_t)np - (int64_t)t) >> 2;
         if (off < -(1 << 25) || off >= (1 << 25)) {
             LOGE("hook: veneer out of B range for %p", target);
-            mprotect((void*)page, 0x1000, PROT_READ | PROT_EXEC);
+            mprotect((void*)page, prot_len, PROT_READ | PROT_EXEC);
             munmap(np, 0x2000);
             return nullptr;
         }
         write32(tramp, insn0);
         uint32_t jb = enc_b(0x14000000, t + 4, (uint64_t)(tramp + 4));
-        if (!jb) { mprotect((void*)page, 0x1000, PROT_READ | PROT_EXEC); munmap(np, 0x2000); return nullptr; }
+        if (!jb) { mprotect((void*)page, prot_len, PROT_READ | PROT_EXEC); munmap(np, 0x2000); return nullptr; }
         write32(tramp + 4, jb);
         __builtin___clear_cache((char*)tramp, (char*)tramp + 8);
 
         write32(target, 0x14000000 | ((uint32_t)off & 0x03FFFFFF));
         __builtin___clear_cache((char*)target, (char*)target + 4);
-        mprotect((void*)page, 0x1000, PROT_READ | PROT_EXEC);
+        mprotect((void*)page, prot_len, PROT_READ | PROT_EXEC);
     } else {
         // 16-byte patch: relocate the first 4 instructions into the trampoline.
         for (int i = 0; i < 4; i++) {
             uint32_t insn = read32((uint8_t*)target + i * 4);
             if (!relocate_one(insn, t + i * 4, tramp + i * 4, (uint64_t)(tramp + i * 4))) {
                 LOGE("hook: relocate failed at %p insn %08x", (uint8_t*)target + i * 4, insn);
-                mprotect((void*)page, 0x1000, PROT_READ | PROT_EXEC);
+                mprotect((void*)page, prot_len, PROT_READ | PROT_EXEC);
                 munmap(np, 0x2000);
                 return nullptr;
             }
         }
-        uint32_t jmp_back = enc_b(0x14000000, t + 16, (uint64_t)(tramp + 16));
-        if (!jmp_back) { mprotect((void*)page, 0x1000, PROT_READ | PROT_EXEC); munmap(np, 0x2000); return nullptr; }
-        write32(tramp + 16, jmp_back);
-        __builtin___clear_cache((char*)tramp, (char*)tramp + 20);
+        if (far) {
+            // absolute jump back, works from any distance
+            write32(tramp + 16, 0x58000050);                 // ldr x16, #8
+            write32(tramp + 20, 0xD61F0200);                 // br x16
+            write64(tramp + 24, (uint64_t)(t + 16));         // -> first unpatched insn
+            __builtin___clear_cache((char*)tramp, (char*)tramp + 32);
+        } else {
+            uint32_t jmp_back = enc_b(0x14000000, t + 16, (uint64_t)(tramp + 16));
+            if (!jmp_back) { mprotect((void*)page, prot_len, PROT_READ | PROT_EXEC); munmap(np, 0x2000); return nullptr; }
+            write32(tramp + 16, jmp_back);
+            __builtin___clear_cache((char*)tramp, (char*)tramp + 20);
+        }
 
+        // patch the target with an absolute jump to the veneer
         write32(target, 0x58000050);
         write32((uint8_t*)target + 4, 0xD61F0200);
         write64((uint8_t*)target + 8, (uint64_t)np);
         __builtin___clear_cache((char*)target, (char*)target + 16);
-        mprotect((void*)page, 0x1000, PROT_READ | PROT_EXEC);
+        mprotect((void*)page, prot_len, PROT_READ | PROT_EXEC);
     }
 
-    LOGI("hook: installed %p -> %p (tramp %p, %s)", target, handler, tramp,
-         short_patch ? "short" : "full");
+    LOGI("hook: installed %p -> %p (tramp %p, %s%s)", target, handler, tramp,
+         far ? "far" : (short_patch ? "short" : "full"), far ? "" : "");
     return tramp;
 }

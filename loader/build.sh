@@ -42,6 +42,9 @@ clang++ $COMMON -c -o $OUT/asm.o      $SRC/hooks_asm.S
 clang++ $COMMON -c -o $OUT/zipfile.o    $SRC/zipfile.cpp
 clang++ $COMMON -c -o $OUT/zipimport.o  $SRC/zipimport.cpp
 clang++ $COMMON -c -o $OUT/renderfix.o  $SRC/renderfix.cpp
+clang++ $COMMON -c -o $OUT/license.o   $SRC/license.cpp
+clang++ $COMMON -c -o $OUT/text_input.o $SRC/text_input.cpp
+clang++ $COMMON -c -o $OUT/sysinfo.o    $SRC/sysinfo.cpp
 
 clang++ $COMMON -c -o $OUT/imgui.o          $IMGUI/imgui.cpp
 clang++ $COMMON -c -o $OUT/imgui_draw.o     $IMGUI/imgui_draw.cpp
@@ -67,7 +70,7 @@ clang++ $COMMON -shared -o $OUT/libadofailoader.so \
   -Wl,--gc-sections \
   $OUT/main.o $OUT/util.o $OUT/hooks.o $OUT/il2cpp.o $OUT/game.o \
   $OUT/input.o $OUT/render.o $OUT/overlay.o $OUT/shims.o $OUT/asm.o \
-  $OUT/zipfile.o $OUT/zipimport.o $OUT/renderfix.o \
+  $OUT/zipfile.o $OUT/zipimport.o $OUT/renderfix.o $OUT/license.o $OUT/text_input.o $OUT/sysinfo.o \
   $OUT/imgui.o $OUT/imgui_draw.o $OUT/imgui_tables.o $OUT/imgui_widgets.o $OUT/imgui_gl3.o \
   $SYSLIB/libc++.a $CLANG_LIB/aarch64-unknown-linux-musl/libc++abi.a \
   $SYSLIB/libc.so $SYSLIB/libdl.so $SYSLIB/libm.so $SYSLIB/liblog.so \

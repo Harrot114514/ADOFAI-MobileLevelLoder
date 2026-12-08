@@ -7,6 +7,8 @@
 #include <string.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <mutex>
 
 // ------------------------------------------------------------------ logging
@@ -161,4 +163,60 @@ uint8_t* read_file(const char* path, size_t* out_size) {
     if (rd != (size_t)sz) { free(buf); return nullptr; }
     if (out_size) *out_size = (size_t)sz;
     return buf;
+}
+
+// ------------------------------------------------- privileged filesystem
+
+// Quote a string for /system/bin/sh (single quotes, embedded ones escaped).
+std::string shell_quote(const std::string& s) {
+    std::string out = "'";
+    for (char c : s) {
+        if (c == '\'') out += "'\\''";
+        else out += c;
+    }
+    out += "'";
+    return out;
+}
+
+std::string root_exec(const std::string& cmd, int* exit_code) {
+    // `timeout` keeps a silent root prompt from blocking the render thread
+    // forever; 20s is enough for a human to tap "allow".
+    std::string full = "timeout 20 su -c " + shell_quote(cmd) + " 2>/dev/null";
+    FILE* p = popen(full.c_str(), "r");
+    if (!p) {
+        if (exit_code) *exit_code = -1;
+        return std::string();
+    }
+    std::string out;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), p)) > 0) out.append(buf, n);
+    int st = pclose(p);
+    if (exit_code) *exit_code = (st == -1) ? -1 : WEXITSTATUS(st);
+    return out;
+}
+
+bool root_available(bool refresh) {
+    static int s = -1;   // -1 unknown, 0 no, 1 yes
+    if (refresh) s = -1;
+    if (s < 0) {
+        int rc = -1;
+        std::string out = root_exec("id", &rc);
+        s = (rc == 0 && out.find("uid=0") != std::string::npos) ? 1 : 0;
+        LOGI("root: su %s", s ? "available" : "not available");
+    }
+    return s == 1;
+}
+
+bool path_readable(const char* path) {
+    return path && access(path, R_OK) == 0;
+}
+
+bool root_copy_file(const std::string& src, const std::string& dst) {
+    int rc = -1;
+    root_exec("cp -f " + shell_quote(src) + " " + shell_quote(dst) +
+              " && chmod 644 " + shell_quote(dst), &rc);
+    if (rc != 0) LOGE("root: copy '%s' -> '%s' failed (rc=%d)", src.c_str(), dst.c_str(), rc);
+    else LOGI("root: copied '%s' -> '%s'", src.c_str(), dst.c_str());
+    return rc == 0;
 }

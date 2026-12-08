@@ -4,6 +4,8 @@
 
 对《冰与火之舞》(A Dance of Fire and Ice) Android 移动版（`com.fizzd.connectedworlds`，v3.3.1，Unity 6000.3.10f1 + il2cpp）注入一个 ImGui 文件选择器，用于加载自定义谱面（`.adofai`）。虽然官方移动版未提供该入口，但游戏的自定义关卡游玩场景 `scnGame` 及其完整加载管线（PC 遗留代码）都随包保留，本工具把这条链路完整接了起来。
 
+> 两种部署方式：**重打包 APK**（传统）或 **免改包注入**（Root + JsHook NativeLib，见 [INJECTION.md](INJECTION.md)）。
+
 
 ## 目录结构
 

@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include <string>
 
 #define TAG "ADoFaiLoader"
 
@@ -30,3 +31,28 @@ uint64_t find_module_base(const char* name);
 
 // Read a file fully into memory (caller frees).
 uint8_t* read_file(const char* path, size_t* out_size);
+
+// ---------------------------------------------------------------------------
+// Privileged filesystem access
+//
+// The loader runs inside the game process, i.e. as the game's uid. Directories
+// like "/" or another app's data are not readable that way, so when `su` is
+// available we shell out to it for listing / copying. Everything degrades
+// gracefully: no root -> plain POSIX calls only.
+// ---------------------------------------------------------------------------
+
+// Quote a string for /system/bin/sh.
+std::string shell_quote(const std::string& s);
+
+// True when `su` exists and grants uid 0. Result is cached; `refresh` re-tests.
+bool root_available(bool refresh = false);
+
+// Run a shell command through su, return its stdout. `exit_code` receives the
+// command's exit status (-1 when popen itself failed).
+std::string root_exec(const std::string& cmd, int* exit_code = nullptr);
+
+// Copy one file with root privileges (source may be unreadable by the app).
+bool root_copy_file(const std::string& src, const std::string& dst);
+
+// True when the current process can read the path.
+bool path_readable(const char* path);
